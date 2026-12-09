@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Espelho SharePoint -> CD</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div id="veredito" class="veredito" hidden></div>
+  <div id="status" class="status">carregando...</div>
+  <div class="botoes">
+    <button id="iniciar">Iniciar</button>
+    <button id="pausar">Pausar</button>
+    <button id="retomar">Retomar</button>
+    <button id="reconferir">Reconferir</button>
+    <button id="rerodar">Rerodar falhas</button>
+  </div>
+  <table class="contadores">
+    <tr><th>Feito / total</th><td id="contador">-</td></tr>
+    <tr><th>Bytes baixados</th><td id="bytes">-</td></tr>
+    <tr><th>Rodada atual</th><td id="rodada">-</td></tr>
+  </table>
+  <h2>Falhas <span id="qtdFalhas">0</span></h2>
+  <ol id="falhas" class="falhas"></ol>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

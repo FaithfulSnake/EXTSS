@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Espelho SharePoint -> CD (somente leitura)",
+  "short_name": "Espelho CD",
+  "version": "1.0.0",
+  "description": "Baixa arquivo por arquivo uma pasta do SharePoint recriando a arvore local, insiste nas falhas e confere contra a arvore original.",
+  "minimum_chrome_version": "116",
+  "permissions": ["downloads", "storage"],
+  "host_permissions": ["https://fanjasadvogados.sharepoint.com/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "content_scripts": [
+    {
+      "matches": ["https://fanjasadvogados.sharepoint.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "action": { "default_popup": "popup.html", "default_title": "Espelho SharePoint -> CD" }
+}

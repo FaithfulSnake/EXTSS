@@ -1,0 +1,9 @@
+{
+  "name": "espelho-sharepoint-cd",
+  "private": true,
+  "description": "Extensao Chrome MV3 que espelha uma pasta do SharePoint arquivo por arquivo (somente leitura).",
+  "scripts": {
+    "test": "node --test test/unit/*.test.mjs",
+    "test:e2e": "node test/e2e/e2e.mjs"
+  }
+}
