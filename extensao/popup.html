@@ -2,26 +2,165 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>Espelho SharePoint -> CD</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mirrorpoint</title>
+<link rel="icon" href="icons/icon-32.png">
 <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <div id="veredito" class="veredito" hidden></div>
-  <div id="status" class="status">carregando...</div>
-  <div class="botoes">
-    <button id="iniciar">Iniciar</button>
-    <button id="pausar">Pausar</button>
-    <button id="retomar">Retomar</button>
-    <button id="reconferir">Reconferir</button>
-    <button id="rerodar">Rerodar falhas</button>
+  <header class="cab">
+    <img class="logo" src="icons/icon-128.png" alt="">
+    <div class="tit">
+      <h1>Mirrorpoint</h1>
+      <div class="rota" id="rota">
+        <span class="ic" data-ic="pasta" style="width:12px;height:12px"></span><span id="rotaOrigem">SharePoint</span><span class="seta" aria-hidden="true">&rarr;</span><span class="destino" id="rotaDestino">Downloads/CD</span>
+      </div>
+    </div>
+    <span class="Label" id="fase"><span class="pt"></span><span id="faseTxt">...</span></span>
+    <button class="btn-icone" id="abrirAba" title="Abrir o painel em uma aba" aria-label="Abrir o painel em uma aba"></button>
+  </header>
+
+  <!-- Erro de comando / aviso pontual -->
+  <div class="flash erro" id="erroCmd" hidden><span class="ic" data-ic="x"></span><div class="corpo" id="erroCmdTxt"></div></div>
+
+  <!-- Ocioso: a pergunta antes de comecar -->
+  <section id="secInicio" hidden>
+    <div class="Box">
+      <div class="Box-header"><h2>Antes de começar</h2></div>
+      <div class="Box-body">
+        <dl class="dl">
+          <dt>Origem</dt><dd id="inicioOrigem"></dd>
+          <dt>Destino</dt><dd><code id="inicioDestino">Downloads/CD</code></dd>
+        </dl>
+        <p class="pergunta">Já existe uma pasta <code id="inicioCD">CD</code> de uma tentativa anterior?</p>
+        <div class="escolhas">
+          <button class="escolha" id="escolhaContinuar">
+            <span class="ic" data-ic="pasta"></span>
+            <span><strong>Sim, continuar de onde parou</strong>
+            <span class="d">Lê a pasta, aproveita o que já está certo (caminho e tamanho) e baixa só o que falta.</span></span>
+          </button>
+          <button class="escolha" id="escolhaZero">
+            <span class="ic" data-ic="baixar"></span>
+            <span><strong>Não, começar do zero</strong>
+            <span class="d">Baixa tudo, arquivo por arquivo, recriando a árvore.</span></span>
+          </button>
+        </div>
+      </div>
+    </div>
+    <div class="flash aviso" id="semAba" hidden><span class="ic" data-ic="alerta"></span>
+      <div class="corpo">Abra uma página de <code>fanjasadvogados.sharepoint.com</code> já logado. A extensão lê a árvore por ela.</div>
+    </div>
+  </section>
+
+  <!-- Bloqueado -->
+  <section id="secBloqueio" hidden>
+    <div class="flash erro"><span class="ic" data-ic="x"></span>
+      <div class="corpo"><div id="bloqueioTxt"></div>
+        <div class="linha-botoes" id="bloqueioAcoes" hidden><button class="btn" id="descartar">Começar esta pasta</button></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Copia anterior esperando leitura (popup: manda para o painel) -->
+  <section id="secAdotando" hidden>
+    <div class="flash info"><span class="ic" data-ic="pasta"></span>
+      <div class="corpo"><div>Árvore lida. Falta ler a pasta <code>CD</code> da cópia anterior para aproveitar o que já está certo.</div>
+        <div class="linha-botoes"><button class="btn primario" id="irAdotar">Ler a pasta CD</button></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Disco (so no painel em aba): escolher a pasta CD e ler -->
+  <section id="secDisco" hidden>
+    <div class="Box">
+      <div class="Box-header"><span class="ic" data-ic="disco"></span><h2 id="discoTitulo">Verificar no disco</h2></div>
+      <div class="Box-body">
+        <p class="muted" id="discoDescricao" style="margin:0 0 10px"></p>
+        <ol class="passos" id="discoPassos" hidden></ol>
+        <div class="linha-botoes" id="discoBotoes">
+          <button class="btn primario grande" id="discoUsarSalva" hidden></button>
+          <button class="btn grande" id="discoEscolher">Escolher a pasta CD…</button>
+        </div>
+        <div class="progresso-disco" id="discoProgresso" hidden><span class="giro"></span><span id="discoProgressoTxt"></span></div>
+        <div class="flash erro" id="discoErro" hidden style="margin:10px 0 0"><span class="ic" data-ic="x"></span><div class="corpo" id="discoErroTxt"></div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Relatorio final -->
+  <section id="secRelatorio" hidden>
+    <div class="resultado" id="resultado">
+      <span class="ic" id="resultadoIc"></span>
+      <div style="flex:1;min-width:0">
+        <h2 id="resultadoTitulo"></h2>
+        <div class="sub" id="resultadoSub"></div>
+        <div class="linha-veredito" id="resultadoVeredito"></div>
+      </div>
+    </div>
+    <div class="Box">
+      <div class="Box-header"><h2>Conferência contra a árvore original</h2><span class="muted" id="relEm" style="font-size:11.5px"></span></div>
+      <ul class="checklist" id="checklist"></ul>
+    </div>
+    <div class="Box">
+      <div class="Box-header">
+        <h2>Pastas <span class="Counter" id="pastasQtd">0</span></h2>
+        <div class="seg-ctl" role="group" aria-label="Filtro de pastas">
+          <button id="filtroProblema" aria-pressed="true">Com diferença</button>
+          <button id="filtroTodas" aria-pressed="false">Todas</button>
+        </div>
+      </div>
+      <ul class="arvore" id="arvore"></ul>
+    </div>
+  </section>
+
+  <!-- Progresso -->
+  <section id="secProgresso" hidden>
+    <ol class="etapas" id="etapas"></ol>
+    <div class="Box progresso">
+      <div class="Box-body">
+        <div class="topo">
+          <span class="grande num" id="numFeitos">0</span>
+          <span class="de" id="numTotal">/ 0 arquivos</span>
+          <span class="pct num" id="pct"></span>
+        </div>
+        <div class="barra" id="barra" role="img" aria-label="">
+          <span class="seg ok" id="segOk"></span><span class="seg andando" id="segAndando"></span><span class="seg falha" id="segFalha"></span><span class="seg resto" id="segResto"></span>
+        </div>
+        <ul class="legenda" id="legenda">
+          <li><span class="pt ok"></span>Feitos <b id="lgOk">0</b></li>
+          <li><span class="pt andando"></span>Baixando <b id="lgAndando">0</b></li>
+          <li><span class="pt falha"></span>Falharam <b id="lgFalha">0</b></li>
+          <li><span class="pt resto"></span>Pendentes <b id="lgResto">0</b></li>
+        </ul>
+        <div class="stats">
+          <div><span class="rot">Baixado</span><span class="val" id="bytes">0 B</span></div>
+          <div><span class="rot">Rodada</span><span class="val" id="rodada">–</span></div>
+          <div><span class="rot">Agora</span><span class="val" id="agora">–</span></div>
+        </div>
+        <p class="msg" id="mensagem"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Os cinco comandos -->
+  <div class="acoes" id="acoes" role="group" aria-label="Comandos">
+    <button class="btn" id="iniciar">Iniciar</button>
+    <button class="btn" id="pausar">Pausar</button>
+    <button class="btn" id="retomar">Retomar</button>
+    <button class="btn" id="reconferir">Reconferir</button>
+    <button class="btn" id="rerodar">Rerodar falhas</button>
   </div>
-  <table class="contadores">
-    <tr><th>Feito / total</th><td id="contador">-</td></tr>
-    <tr><th>Bytes baixados</th><td id="bytes">-</td></tr>
-    <tr><th>Rodada atual</th><td id="rodada">-</td></tr>
-  </table>
-  <h2>Falhas <span id="qtdFalhas">0</span></h2>
-  <ol id="falhas" class="falhas"></ol>
+
+  <!-- Falhas -->
+  <section class="Box" id="secFalhas">
+    <div class="Box-header"><h2>Falhas <span class="Counter" id="qtdFalhas">0</span></h2></div>
+    <ul class="falhas" id="falhas"></ul>
+  </section>
+
+  <footer class="rodape"><span class="ic" data-ic="cadeado"></span>
+    <span>Somente leitura no SharePoint (só GET e download). A conferência prova caminho, existência e tamanho; o conteúdo (sha256) fica para fora da extensão.</span>
+  </footer>
+
   <script type="module" src="popup.js"></script>
 </body>
 </html>

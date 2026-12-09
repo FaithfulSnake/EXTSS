@@ -1,8 +1,9 @@
-# Espelho SharePoint → CD (somente leitura)
+# Mirrorpoint: espelho de pasta do SharePoint
 
 Extensão Chrome MV3 (descompactada) que baixa **arquivo por arquivo** uma pasta inteira
 do SharePoint, recriando a árvore de diretórios em `Downloads/CD`. Ela insiste nos arquivos
-que falham e, no fim, confere o resultado contra a árvore original.
+que falham e, no fim, confere o resultado contra a árvore original. A conferência pode ler
+a própria pasta `CD` no disco, que é a prova final de que a cópia está completa.
 
 O ZIP automático do SharePoint tem teto de 20 GB e 10.000 arquivos e morre com erro de
 permissão. Aqui cada arquivo é um download próprio, feito na sessão do próprio usuário.
@@ -36,8 +37,13 @@ e falha se aparecer:
 
 No E2E, todas as requisições recebidas pelo SharePoint simulado foram GET.
 
+A pasta `CD` no disco só é lida **em modo leitura** (`showDirectoryPicker({ mode: 'read' })`).
+A extensão lista nomes e tamanhos e não grava nem apaga nada por esse caminho. O mesmo teste
+falha se aparecer `mode: 'readwrite'`, `createWritable`, `removeEntry`, `move()` ou
+`create: true` no código da extensão.
+
 As únicas coisas que a extensão apaga ficam **no disco local e no histórico de downloads do
-Chrome**. São elas:
+Chrome**, sempre pelo `chrome.downloads`. São elas:
 
 - a cópia local de um arquivo que chegou com tamanho errado (`chrome.downloads.removeFile`);
 - a entrada de histórico de um download cancelado por ela mesma.
@@ -60,8 +66,33 @@ Chrome 116 ou mais novo.
 
 ## Operação
 
-Clique no ícone da extensão para abrir o popup. Ele mostra o veredito, a fase atual, os
-contadores feito/total, os bytes baixados e a rodada, a lista de falhas e cinco botões:
+Clique no ícone da extensão para abrir o popup. Durante a rodada, ele mostra:
+
+- as etapas (árvore, teste, download, conferência, origem);
+- uma barra com feitos, baixando, falharam e pendentes;
+- os bytes baixados, a rodada atual e o que está acontecendo agora;
+- a lista de falhas.
+
+O botão no canto superior direito abre o mesmo painel numa aba, com mais espaço. É nele que
+a extensão lê a pasta `CD` no disco, porque o seletor de pasta do sistema fecharia o popup.
+
+### Primeira vez (ou depois de reinstalar)
+
+Com a extensão parada e sem rodada salva, o popup pergunta:
+**"Já existe uma pasta CD de uma tentativa anterior?"**
+
+- **Não, começar do zero.** Baixa tudo, arquivo por arquivo.
+- **Sim, continuar de onde parou.** Abre o painel e pede para escolher a pasta `CD` (ou a
+  pasta Downloads que a contém). A extensão:
+  1. enumera a árvore original (Fase 1);
+  2. lê a pasta `CD` e dá como **feito** todo arquivo com o caminho e o tamanho certos;
+  3. baixa só o que falta ou está com tamanho errado, **por cima** da cópia ruim, sem criar
+     `arquivo (1).pdf`;
+  4. segue normalmente com rodadas, conferência e snapshot 2.
+
+O Chrome lembra a pasta escolhida. Da próxima vez, basta confirmar a permissão de leitura.
+
+### Botões
 
 | Botão | O que faz |
 |---|---|
@@ -70,6 +101,37 @@ contadores feito/total, os bytes baixados e a rodada, a lista de falhas e cinco 
 | **Retomar** | Retoma a fila e os downloads pausados. Também é o botão depois de "sessão expirada". |
 | **Reconferir** | Roda a Fase 4 de novo (entre rodadas ou depois de concluir). |
 | **Rerodar falhas** | Dá um novo crédito de 5 tentativas a tudo que está "falhou" e abre uma rodada. |
+| **Começar esta pasta** | Só aparece quando o estado salvo é de outra configuração (por exemplo, outra `PASTA_ALVO`). Descarta o estado antigo e volta à pergunta inicial. Não toca nos arquivos do disco. |
+
+### Relatório final
+
+Ao concluir, o popup mostra o resultado no lugar da barra:
+
+- **Faixa de resultado.** "Cópia completa, conferida no disco", "Cópia completa" (ainda sem a
+  leitura do disco) ou "Faltando N arquivos", separando *faltou baixar* de *mudou na origem*.
+- **Checklist.** Arquivos, bytes, pastas, mudanças na origem, sobras, pastas vazias, arquivos
+  de 0 byte e disco, cada item com ícone de ok, alerta ou erro.
+- **Pastas.** A árvore inteira com arquivos, subpastas e bytes esperados × obtidos. O filtro
+  "Com diferença" mostra só as pastas com problema.
+
+### Verificar no disco: a certeza final
+
+O item **Disco** do checklist tem o botão **Verificar no disco**. Ele abre o painel, pede a
+pasta `CD` e lê todos os arquivos e pastas de verdade (só nomes e tamanhos), comparando com a
+árvore original:
+
+- cada arquivo do manifest existe no caminho certo, com o tamanho certo;
+- cada pasta existe, com a contagem de arquivos, de subpastas e de bytes;
+- sobras: arquivos e pastas que não estão no manifest, `arquivo (1).pdf` e downloads
+  `.crdownload` incompletos.
+
+Um arquivo que estava "feito" mas falta no disco, ou tem tamanho errado, volta para a fila e
+é baixado de novo por cima. Um arquivo que não estava "feito" mas está certo no disco é
+aproveitado. O resultado fica em `CD/_verificacao_disco.json`, e a faixa passa a dizer
+"conferida no disco".
+
+Se a faixa disser **"Cópia completa, conferida no disco"**, não há o que rodar de novo:
+todo arquivo da árvore original está no disco, no caminho e com o tamanho certos.
 
 ### Sequência das fases
 
@@ -132,6 +194,7 @@ rodada continua de onde parou.
 | `_conferencia.json` | Veredito, resumo e tabela **por pasta**: arquivos, subpastas e bytes, cada um esperado × obtido, mais o que falta. Também lista os arquivos locais fora do manifest. |
 | `_falhas.json` | Arquivos que não vieram, com classe (`faltou_baixar` ou `mudou_na_origem`), motivo, último erro e tentativas. |
 | `_mudancas.json` | Diff snapshot 1 × snapshot 2 por `UniqueId`: adicionados, removidos, renomeados/movidos, modificados (e pastas adicionadas/removidas). |
+| `_verificacao_disco.json` | Resultado da leitura da pasta `CD` no disco: resumo, arquivos ausentes ou com tamanho errado (com a classe), sobras, `.crdownload` e tabela por pasta. |
 
 Os relatórios são regravados a cada conferência (`conflictAction: "overwrite"`). Por isso o
 arquivo em disco é sempre o último.
@@ -212,8 +275,14 @@ obrigou um caminho específico:
 - **Contagem por pasta.** Arquivos são comparados com `/Files` e subpastas com `/Folders`,
   separadamente. O `ItemCount` do SharePoint (que soma os dois) só serve para gerar
   `avisos` no manifest quando diverge de `Files + Folders`.
-- **"Arquivos locais fora do manifest".** A extensão não lê o disco: essa lista vem do
-  histórico de downloads do Chrome dentro de `CD/`. Ela ignora `CD/_*.json` e `.keep`.
+- **"Arquivos locais fora do manifest".** No `_conferencia.json`, essa lista vem do histórico
+  de downloads do Chrome dentro de `CD/`. No `_verificacao_disco.json`, vem da leitura real da
+  pasta. As duas ignoram `CD/_*.json` e `.keep`.
+- **Leitura do disco numa aba.** O seletor de pasta (File System Access API) fecha o popup,
+  então ela acontece no painel (`popup.html?aba=1`). A pasta escolhida fica guardada no
+  IndexedDB da extensão, e a permissão de leitura é pedida de novo quando o Chrome a esquece.
+- **Gravar por cima.** Quando um arquivo vai ser baixado de novo porque a cópia no disco está
+  errada (leitura do disco ou continuação), o download usa `conflictAction: "overwrite"`.
 - **Uma aba do SharePoint aberta** é necessária na Fase 1, nas sondas e no snapshot 2. O
   service worker não tem os cookies da sessão; o content script na página faz os GET. Os
   downloads em si não precisam da aba.
@@ -223,9 +292,10 @@ obrigou um caminho específico:
 
 ## Limites
 
-- **A conferência prova existência, caminho e tamanho em bytes. Não prova conteúdo.** A
-  extensão não lê o disco, e o REST clássico não expõe hash de conteúdo (o `ETag` é de versão).
-  A prova de integridade real é o passo seguinte, fora da extensão: comparar
+- **A conferência prova existência, caminho e tamanho em bytes. Não prova conteúdo.** Mesmo
+  na verificação no disco, a extensão lê só nomes e tamanhos, nunca o conteúdo. O REST
+  clássico também não expõe hash de conteúdo (o `ETag` é de versão). A prova de integridade
+  byte a byte é o passo seguinte, fora da extensão: comparar
   `C:\Users\<usuário>\Downloads\CD` contra o `_manifest.json` em contagem, bytes e sha256.
 - Arquivo de 0 byte é sinalizado (`arquivosZeroByte` no resumo do `_conferencia.json`), porque
   0 = 0 não prova nada.
@@ -239,14 +309,19 @@ obrigou um caminho específico:
 
 ## Começar outra pasta ou zerar
 
-O estado é amarrado à `PASTA_ALVO` do `config.js`. Para baixar outra pasta, ou recomeçar do zero:
+O estado é amarrado à `PASTA_ALVO` do `config.js`.
 
-1. Mova a pasta `Downloads/CD` antiga para outro lugar (ou renomeie). Do contrário, o
-   `uniquify` do Chrome cria `arquivo (1).pdf` ao lado dos antigos.
-2. Se for outra pasta, edite `PASTA_ALVO` em `extensao/lib/config.js`.
-3. Em `chrome://extensions`, **remova** a extensão e carregue de novo. Remover apaga o
-   `chrome.storage.local`. Só recarregar mantém o estado, e com outra `PASTA_ALVO` a
-   extensão fica bloqueada de propósito, para não misturar duas rodadas.
+- **Atualizar a extensão sem perder nada.** Troque os arquivos da pasta `extensao` e clique
+  no botão de recarregar em `chrome://extensions`. Recarregar mantém o estado.
+- **Reinstalar no meio de uma cópia.** Remover a extensão apaga o estado. Ao carregar de
+  novo, responda **"Sim, continuar de onde parou"** e escolha a pasta `CD`. Nada do que já
+  está certo no disco é baixado de novo.
+- **Mudar a configuração.** Edite `extensao/lib/config.js` e recarregue. Se o estado salvo
+  for de outra configuração, a extensão bloqueia de propósito, para não misturar duas
+  rodadas, e mostra **Começar esta pasta**, que leva de volta à pergunta inicial.
+- **Outra pasta do SharePoint.** Mova a `Downloads/CD` antiga para outro lugar (ou
+  renomeie), edite `PASTA_ALVO` e use **Começar esta pasta** ou reinstale. Do contrário, os
+  arquivos novos se misturam aos antigos dentro de `CD`.
 
 ## Testes
 
@@ -257,7 +332,8 @@ npm test
 ```
 
 Roda os testes unitários: nomes e caminhos, paginação de 12.003 arquivos, fallback de `$skip`
-ignorado, diff de snapshots, conferência e veredito, e a varredura de somente leitura.
+ignorado, diff de snapshots, conferência e veredito, comparação com o disco, a árvore do
+relatório visual e a varredura de somente leitura.
 
 ```bash
 npm run test:e2e
@@ -269,7 +345,14 @@ carregada, mapeando `fanjasadvogados.sharepoint.com` para o servidor local. O te
 
 - roda a extensão do início ao fim;
 - fecha o Chrome no meio e confere que ela retoma;
-- confere o disco, os relatórios e que todas as requisições foram GET.
+- confere o disco, os relatórios e que todas as requisições foram GET;
+- verifica no disco uma cópia com um arquivo faltando, um com tamanho errado e sobras, e
+  confere que só os dois divergentes são baixados de novo, por cima;
+- apaga o estado (como uma reinstalação), continua a partir da pasta `CD` e confere que só
+  o que faltava foi baixado.
+
+O seletor de pasta do sistema não é automatizável. No E2E, a pasta `CD` é espelhada no OPFS
+do navegador, que tem a mesma API de leitura.
 
 Use `CHROME=/caminho/do/chrome` para outro binário (precisa aceitar `--load-extension`).
 
@@ -287,14 +370,16 @@ extensao/
   manifest.json      MV3, permissions downloads + storage, host do tenant
   background.js      service worker: fases, fila, rodadas, sondas, conferência, relatórios
   content.js         proxy de GET na página do SharePoint (mesma origem, não toca no DOM)
-  popup.html/.css/.js
+  popup.html/.css/.js  popup e painel (estilo GitHub, claro e escuro)
+  icons/
   lib/
     config.js        ambiente e parâmetros
     sharepoint.js    URLs REST e enumeração em largura
     caminhos.js      sanitização, encurtamento, colisões
     manifesto.js     manifest e diff de snapshots
     conferencia.js   Fase 4 e tabela por pasta
-    relatorios.js    _renomeados, _pastas_vazias, _falhas, veredito
+    relatorios.js    _renomeados, _pastas_vazias, _falhas, veredito, árvore do relatório
+    disco.js         leitura da pasta CD (somente leitura) e comparação com a árvore
     util.js
 test/
   unit/              node --test

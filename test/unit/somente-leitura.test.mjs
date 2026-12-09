@@ -31,3 +31,14 @@ test('manifest pede so downloads + storage e o host do tenant', () => {
   assert.deepEqual(m.permissions, ['downloads', 'storage']);
   assert.deepEqual(m.host_permissions, ['https://fanjasadvogados.sharepoint.com/*']);
 });
+
+test('o disco tambem so e lido: nada abre arquivo para escrita, cria ou apaga', () => {
+  for (const f of arquivos) {
+    const s = fs.readFileSync(f, 'utf8');
+    assert.doesNotMatch(s, /createWritable|createSyncAccessHandle|removeEntry|\.move\(|create:\s*true/, f);
+    assert.doesNotMatch(s, /mode:\s*['"]readwrite['"]/, f);
+  }
+  const popup = fs.readFileSync(path.join(DIR, 'popup.js'), 'utf8');
+  for (const m of popup.matchAll(/showDirectoryPicker\(\{([^}]*)\}/g)) assert.match(m[1], /mode:\s*'read'/);
+  assert.match(popup, /const o = \{ mode: 'read' \};/);
+});

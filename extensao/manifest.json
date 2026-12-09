@@ -1,12 +1,18 @@
 {
   "manifest_version": 3,
-  "name": "Espelho SharePoint -> CD (somente leitura)",
-  "short_name": "Espelho CD",
-  "version": "1.0.0",
-  "description": "Baixa arquivo por arquivo uma pasta do SharePoint recriando a arvore local, insiste nas falhas e confere contra a arvore original.",
+  "name": "Mirrorpoint — SharePoint folder mirror",
+  "short_name": "Mirrorpoint",
+  "version": "1.1.0",
+  "description": "Espelha uma pasta do SharePoint no disco, arquivo por arquivo, insiste nas falhas e prova que a copia bate com a arvore original. Somente leitura.",
   "minimum_chrome_version": "116",
   "permissions": ["downloads", "storage"],
   "host_permissions": ["https://fanjasadvogados.sharepoint.com/*"],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "background": { "service_worker": "background.js", "type": "module" },
   "content_scripts": [
     {
@@ -16,5 +22,13 @@
       "all_frames": false
     }
   ],
-  "action": { "default_popup": "popup.html", "default_title": "Espelho SharePoint -> CD" }
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Mirrorpoint",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png"
+    }
+  }
 }

@@ -8,6 +8,12 @@ import { dirname, basename, profundidade } from './util.js';
  *  raizNorm: pasta de Downloads normalizada, terminando em '/'
  */
 export function conferirArquivo({ a, st, item, raizNorm, raizLocal, localRel, norm }) {
+  if (st && st.status === 'feito' && st.dlId == null && st.adotado) {
+    // Veio de uma copia anterior: conferido lendo o disco (caminho + tamanho), sem download.
+    const esperado = st.tamanhoOrigem != null ? st.tamanhoOrigem : a.size;
+    if (st.bytes !== esperado) return { ok: false, motivo: 'tamanho_divergente', bytes: st.bytes, esperado };
+    return { ok: true, bytes: st.bytes, real: null, zero: a.size === 0, versaoNova: false, viaDisco: true };
+  }
   if (!st || st.status !== 'feito' || st.dlId == null) {
     return { ok: false, motivo: (st && st.motivo) || (st && st.status === 'baixando' ? 'em_andamento' : 'nao_baixado') };
   }

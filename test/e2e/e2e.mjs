@@ -21,6 +21,7 @@ const UD = path.join(TMP, 'perfil');
 const EXT = path.join(TMP, 'extensao');
 const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
 const logChrome = fs.createWriteStream(path.join(TMP, 'chrome.log'));
+const processos = new Set(); // todo Chrome lancado; morto no fim mesmo se o teste falhar
 const logSw = [];
 
 function passo(t) {
@@ -136,6 +137,8 @@ class Cdp {
 }
 
 async function lancarChrome(portaSp, portaDebug) {
+  const ocupada = await fetch(`http://127.0.0.1:${portaDebug}/json/version`).then(() => true, () => false);
+  assert.ok(!ocupada, `porta ${portaDebug} ja tem um Chrome (sobra de outra execucao?): feche-o antes`);
   const proc = spawn(CHROME, [
     '--headless=new', '--no-sandbox', '--no-first-run', '--no-default-browser-check',
     `--user-data-dir=${UD}`,
@@ -148,6 +151,8 @@ async function lancarChrome(portaSp, portaDebug) {
     'about:blank',
   ], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' } });
   proc.stderr.pipe(logChrome, { end: false });
+  processos.add(proc);
+  proc.once('exit', () => processos.delete(proc));
   let ws;
   for (let i = 0; i < 100 && !ws; i++) {
     try {
@@ -209,6 +214,21 @@ async function abrirPaginas(ch) {
   return { sp, popup };
 }
 
+/** Abre uma pagina da extensao e so devolve quando ela carregou de fato (apos um reload, a primeira pode cair em erro). */
+async function abrirExtensao(ch, caminho) {
+  for (let i = 0; i < 30; i++) {
+    const alvo = await ch.cdp.abrir(`chrome-extension://${ch.id}/${caminho}`);
+    await dormir(600);
+    const pronto = await ch.cdp
+      .avaliar(alvo.sessionId, "location.protocol === 'chrome-extension:' && typeof chrome.runtime?.sendMessage === 'function'")
+      .catch(() => false);
+    if (pronto) return alvo;
+    await ch.cdp.enviar('Target.closeTarget', { targetId: alvo.targetId }).catch(() => {});
+    await dormir(500);
+  }
+  throw new Error('a extensao nao voltou depois do reload: ' + caminho);
+}
+
 const statusDe = (ch, pg) => ch.cdp.avaliar(pg.popup.sessionId, "chrome.runtime.sendMessage({tipo:'status'})");
 const storageDe = (ch, pg) => ch.cdp.avaliar(pg.popup.sessionId, 'chrome.storage.local.get(null)');
 
@@ -247,7 +267,7 @@ async function main() {
       sp.removerArquivo(f['Falhas/sumido.pdf']);
       sp.renomearArquivo(f['Falhas/renomeado.pdf'], 'renomeado-v2.pdf');
       sp.modificarArquivo(f['Falhas/modificado.pdf'], 120);
-      sp.criarArquivo('Novos/novo.pdf', { tamanho: 64 });
+      f['Novos/novo.pdf'] = sp.criarArquivo('Novos/novo.pdf', { tamanho: 64 });
     },
   });
   await new Promise((r) => servidor.listen(0, '127.0.0.1', r));
@@ -274,7 +294,6 @@ async function main() {
   s = await esperar(ch, pg, (x) => x.fase === 'concluido', 'concluir', 240_000);
   const depois = await storageDe(ch, pg);
   await fecharChrome(ch);
-  servidor.close();
 
   passo('4. Conferencias');
   const ctl = depois.ctl;
@@ -391,7 +410,155 @@ async function main() {
   for (const [, d] of eventos) pico = Math.max(pico, (atual += d));
   ok(pico <= 3, `no maximo 3 downloads simultaneos (pico ${pico})`);
 
+  // Relatorio visual guardado para o popup
+  ok(depois.rel && depois.rel.final && depois.rel.veredito === s.veredito && depois.rel.linhas.length === 17, 'relatorio visual salvo (rel) com a tabela das 17 pastas');
+  ok(depois.rel.arquivos.faltouBaixar === 2 && depois.rel.arquivos.mudouNaOrigem === 1, 'rel separa faltou baixar / mudou na origem');
+
+  await etapaDisco({ portaSp, log, f, CD, ok, veredito: s.veredito });
+  await etapaReinstalar({ portaSp, log, f, CD, ok });
+  servidor.close();
+
   console.log(`\nE2E OK. ${log.length} requisicoes, ${log.filter((e) => e.caminho.includes('download.aspx')).length} downloads.`);
+}
+
+// ------------------------------------------------------------ disco (File System Access)
+
+/** Arquivos reais de CD: [[caminho, bytes]] e pastas. */
+function lerCD(CD) {
+  const arquivos = [];
+  const pastas = [];
+  for (const x of fs.readdirSync(CD, { recursive: true }).map(String)) {
+    const st = fs.statSync(path.join(CD, x));
+    if (st.isDirectory()) pastas.push(x);
+    else arquivos.push([x, st.size]);
+  }
+  return { arquivos, pastas };
+}
+
+/**
+ * Monta no OPFS da pagina um espelho da pasta CD (mesmos nomes e tamanhos) e devolve
+ * o diretorio em window.__cd. O seletor de pasta do sistema nao e automatizavel; o OPFS
+ * tem a mesma API (FileSystemDirectoryHandle), entao a extensao le pelo mesmo caminho.
+ */
+async function esperarPainel(ch, sessao) {
+  for (let i = 0; i < 100; i++) {
+    const pronto = await ch.cdp
+      .avaliar(sessao, "location.protocol === 'chrome-extension:' && document.readyState === 'complete' && !!window.mirrorpoint && !!navigator.storage")
+      .catch(() => false);
+    if (pronto) return;
+    await dormir(100);
+  }
+  const estado = await ch.cdp
+    .avaliar(sessao, "JSON.stringify({ href: location.href, rs: document.readyState, mp: typeof window.mirrorpoint, st: typeof navigator.storage })")
+    .catch((e) => String(e));
+  throw new Error('painel nao carregou: ' + estado);
+}
+
+async function montarEspelho(ch, sessao, { arquivos, pastas }) {
+  await esperarPainel(ch, sessao);
+  const js = `(async () => {
+    const lista = ${JSON.stringify(arquivos)};
+    const pastas = ${JSON.stringify(pastas)};
+    const raiz = await navigator.storage.getDirectory();
+    try { await raiz.removeEntry('CD', { recursive: true }); } catch {}
+    const cd = await raiz.getDirectoryHandle('CD', { create: true });
+    const dir = async (rel) => { let d = cd; for (const p of rel.split('/').filter(Boolean)) d = await d.getDirectoryHandle(p, { create: true }); return d; };
+    for (const p of pastas) await dir(p);
+    for (const [c, n] of lista) {
+      const partes = c.split('/'); const nome = partes.pop();
+      const h = await (await dir(partes.join('/'))).getFileHandle(nome, { create: true });
+      const w = await h.createWritable(); await w.write(new Uint8Array(n)); await w.close();
+    }
+    window.__cd = cd;
+    return lista.length;
+  })()`;
+  return ch.cdp.avaliar(sessao, js);
+}
+
+async function etapaDisco({ portaSp, log, f, CD, ok, veredito }) {
+  passo('5. Verificar no disco: le a pasta CD e confronta com a arvore original');
+  const ch = await lancarChrome(portaSp, 9353);
+  const pg = await abrirPaginas(ch);
+  const painel = await ch.cdp.abrir(`chrome-extension://${ch.id}/popup.html?aba=1`);
+  await dormir(800);
+  const real = lerCD(CD);
+  // No espelho: um arquivo some, outro muda de tamanho, sobra um "(1)" e um .crdownload,
+  // e as pastas vazias foram criadas a mao.
+  const esp = {
+    arquivos: real.arquivos
+      .filter(([c]) => c !== 'Lote/doc-001.pdf')
+      .map(([c, n]) => [c, c === 'Lote/doc-002.pdf' ? n + 1 : n])
+      .concat([['Lote/doc-001 (1).pdf', 210], ['Lote/parcial.pdf.crdownload', 5]]),
+    pastas: real.pastas.concat(['OneNote', 'Fiscal/Vazia Folha']),
+  };
+  await montarEspelho(ch, painel.sessionId, esp);
+  const tAntes = Date.now();
+  await ch.cdp.avaliar(painel.sessionId, 'mirrorpoint.verificarDisco(window.__cd)');
+  const est = await ch.cdp.avaliar(painel.sessionId, 'mirrorpoint.estado()');
+  ok(est.estado === 'feito' && !est.erro, `leitura do disco concluida (${est.texto})`);
+  const st0 = await storageDe(ch, pg);
+  const d = st0.disco;
+  ok(d && d.modo === 'verificar', 'resultado do disco salvo');
+  ok(d.resumo.arquivos.ausentes === 4 && d.resumo.arquivos.tamanho === 1, `disco: 4 ausentes (3 ja em falha + doc-001) e 1 com tamanho errado (${JSON.stringify(d.resumo.arquivos)})`);
+  ok(d.resumo.extras === 1 && d.extras[0].caminho === 'Lote/doc-001 (1).pdf', 'disco: sobra "(1)" detectada');
+  ok(d.resumo.incompletos === 1, 'disco: .crdownload detectado');
+  ok(d.resumo.pastas.vaziasFaltando === 0, 'disco: pastas vazias criadas a mao foram vistas');
+  ok(d.acoes.divergentes === 2, 'disco: as 2 divergencias em arquivos "feitos" voltaram para a fila');
+  ok(fs.existsSync(path.join(CD, '_verificacao_disco.json')), 'CD/_verificacao_disco.json gravado');
+  const s = await esperar(ch, pg, (x) => x.fase === 'concluido', 'concluir depois da verificacao no disco', 120_000);
+  const pedidos = log.filter((e) => e.t > tAntes && e.caminho.includes('download.aspx')).map((e) => e.arquivo);
+  // A nova rodada leva os 2 divergentes e, pela regra das rodadas, as falhas antigas que ainda tem tentativa.
+  const permitidos = ['Lote/doc-001.pdf', 'Lote/doc-002.pdf', 'Falhas/proibido.pdf', 'Falhas/tamanho_errado.pdf'].map((r) => f[r].UniqueId);
+  ok(
+    pedidos.includes(f['Lote/doc-001.pdf'].UniqueId) && pedidos.includes(f['Lote/doc-002.pdf'].UniqueId) && pedidos.every((id) => permitidos.includes(id)),
+    `baixados de novo: os 2 divergentes (+ falhas antigas com tentativa sobrando); nenhum arquivo certo (${pedidos.length} pedidos)`,
+  );
+  const todos = lerCD(CD).arquivos.map(([c]) => c);
+  ok(!todos.some((x) => /\(\d+\)\.[^/]*$/.test(x)), 'baixados por cima: nenhum "(1)" no disco real');
+  ok(s.veredito === veredito, `veredito igual ao anterior: ${s.veredito}`);
+  const titulo = await ch.cdp.avaliar(painel.sessionId, "document.getElementById('resultadoTitulo').textContent");
+  ok(titulo === 'Faltando 3 arquivos', `painel mostra o resultado: "${titulo}"`);
+  await fecharChrome(ch);
+}
+
+// ------------------------------------------------------------ reinstalar e continuar
+
+async function etapaReinstalar({ portaSp, log, f, CD, ok }) {
+  passo('6. Reinstalar (estado apagado) e "continuar de onde parou" lendo a pasta CD');
+  // Simula remover e carregar a extensao de novo: apaga todo o estado salvo e abre o
+  // Chrome do zero (o mesmo que a extensao recem-instalada ve: storage vazio).
+  let ch = await lancarChrome(portaSp, 9354);
+  const antes = await abrirExtensao(ch, 'popup.html');
+  await ch.cdp.avaliar(antes.sessionId, 'chrome.storage.local.clear().then(() => true)');
+  await fecharChrome(ch);
+  ch = await lancarChrome(portaSp, 9355);
+  const pg = await abrirPaginas(ch);
+  const s0 = await statusDe(ch, pg);
+  ok(s0.fase === 'ocioso' && s0.total === 0, 'estado apagado: extensao parada, como recem-instalada');
+  const painel = await abrirExtensao(ch, 'popup.html?aba=1#continuar');
+  const real = lerCD(CD);
+  // Espelho fiel do disco, menos um arquivo (para provar que so o que falta e baixado).
+  await montarEspelho(ch, painel.sessionId, { arquivos: real.arquivos.filter(([c]) => c !== 'Lote/doc-003.pdf'), pastas: real.pastas });
+  const tAntes = Date.now();
+  await ch.cdp.avaliar(painel.sessionId, 'mirrorpoint.continuarCopia(window.__cd)');
+  const est = await ch.cdp.avaliar(painel.sessionId, 'mirrorpoint.estado()');
+  ok(est.estado === 'feito' && !est.erro, `copia anterior lida (${est.erro || est.texto})`);
+  const s = await esperar(ch, pg, (x) => x.fase === 'concluido', 'concluir a continuacao', 180_000);
+  const st = await storageDe(ch, pg);
+  ok(st.ctl.adotar === true && st.ctl.adocao.adotados === 58 && st.ctl.adocao.pendentes === 5,
+    `aproveitados ${st.ctl.adocao.adotados} arquivos do disco, ${st.ctl.adocao.pendentes} para baixar`);
+  const idsPend = ['Lote/doc-003.pdf', 'Falhas/renomeado.pdf', 'Falhas/proibido.pdf', 'Falhas/tamanho_errado.pdf', 'Novos/novo.pdf'].map((r) => f[r].UniqueId);
+  const pedidos = log.filter((e) => e.t > tAntes && e.caminho.includes('download.aspx'));
+  const fora = pedidos.filter((e) => !idsPend.includes(e.arquivo));
+  ok(fora.length === 0, `so o que faltava foi baixado (${pedidos.length} pedidos, ${fora.length} fora da lista: ${fora.map((e) => (Object.entries(f).find(([, v]) => v.UniqueId === e.arquivo) || [e.arquivo])[0] + ' ' + e.status).join(' ; ')})`);
+  ok(pedidos.some((e) => e.arquivo === f['Lote/doc-003.pdf'].UniqueId && e.status === 200), 'o arquivo que faltava no disco veio');
+  ok(s.veredito === 'FALTANDO 2 arquivos: faltou baixar 2 | mudou na origem 0', `veredito: ${s.veredito}`);
+  ok(fs.statSync(path.join(CD, 'Falhas/renomeado-v2.pdf')).size === 100 && fs.statSync(path.join(CD, 'Novos/novo.pdf')).size === 64,
+    'renomeado e novo na origem baixados nos caminhos atuais');
+  const todos = lerCD(CD).arquivos.map(([c]) => c);
+  ok(!todos.some((x) => /\(\d+\)\.[^/]*$/.test(x)), 'nenhum "(1)": o que faltava foi gravado por cima');
+  ok(st.rel.arquivos.viaDisco === 58, 'relatorio conta os arquivos conferidos pelo disco');
+  await fecharChrome(ch);
 }
 
 main()
@@ -400,6 +567,7 @@ main()
     process.exitCode = 1;
   })
   .finally(() => {
+    for (const p of processos) p.kill('SIGKILL');
     fs.writeFileSync(path.join(TMP, 'service-worker.log'), logSw.join('\n'));
     console.log('logs em', TMP);
     setTimeout(() => process.exit(process.exitCode || 0), 200);

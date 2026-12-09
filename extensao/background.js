@@ -13,8 +13,9 @@ import * as SP from './lib/sharepoint.js';
 import { montarManifesto, compactar, descompactar, diffSnapshots } from './lib/manifesto.js';
 import { conferirArquivo, tabelaPorPasta, extrasLocais } from './lib/conferencia.js';
 import * as R from './lib/relatorios.js';
+import { compararComDisco, LIMITE_DISCO } from './lib/disco.js';
 
-const FASES_ATIVAS = new Set(['enumerando', 'teste', 'vazias', 'baixando', 'aguardando', 'conferindo', 'snapshot2']);
+const FASES_ATIVAS = new Set(['enumerando', 'adotando', 'teste', 'vazias', 'baixando', 'aguardando', 'conferindo', 'snapshot2']);
 const DANGER_OK = new Set([
   'safe', 'accepted', 'allowlistedByPolicy', 'deepScannedSafe', 'deepScannedOpenedDangerous',
   'asyncScanning', 'asyncLocalPasswordScanning',
@@ -40,6 +41,9 @@ const S = {
   seq: 0,
   norm: normalizador(true),
   timer: null,
+  rel: null, // relatorio visual da ultima conferencia (persistido em 'rel')
+  disco: null, // ultima leitura da pasta CD no disco (persistido em 'disco')
+  dif: null, // diff snapshot 1 x snapshot 2 (persistido em 'dif')
 };
 
 function ctlInicial() {
@@ -61,6 +65,8 @@ function ctlInicial() {
     veredito: '',
     iniciadoEm: null,
     concluidoEm: null,
+    adotar: false, // continuar uma copia anterior: le a pasta CD e aproveita o que ja esta certo
+    adocao: null,
   };
 }
 
@@ -80,6 +86,9 @@ async function carregar() {
     for (const a of S.m1.arquivos) S.idx.set(a.relPath, a);
   }
   S.plano = tudo.plano || null;
+  S.rel = tudo.rel || null;
+  S.disco = tudo.disco || null;
+  S.dif = tudo.dif || null;
   for (const [k, v] of Object.entries(tudo)) if (k.startsWith('st:')) S.st.set(k.slice(3), v);
   try {
     const info = await chrome.runtime.getPlatformInfo();
@@ -91,8 +100,8 @@ async function carregar() {
     S.ctl.fase = 'bloqueado';
     S.ctl.bloqueio = 'config';
     S.ctl.mensagem =
-      `O estado salvo e de outra pasta (${S.ctl.pastaAlvo}). Para comecar outra pasta, remova e ` +
-      'carregue a extensao de novo (isso apaga o estado).';
+      `O estado salvo e de outra pasta (${S.ctl.pastaAlvo}). Clique "Comecar esta pasta" para ` +
+      'descartar o estado antigo (os arquivos ja baixados no disco nao sao tocados).';
     return;
   }
   await reconciliar();
@@ -139,7 +148,7 @@ async function salvarAgora(...rels) {
 function mensagem(txt) {
   S.ctl.mensagem = txt;
   sujarCtl();
-  console.log('[espelho]', txt);
+  console.log('[mirrorpoint]', txt);
 }
 
 const localDe = (rel) => (S.st.get(rel) && S.st.get(rel).local) || rel;
@@ -194,6 +203,8 @@ async function passo() {
   switch (c.fase) {
     case 'enumerando':
       return faseEnumerar();
+    case 'adotando':
+      return undefined; // espera a pagina da extensao ler a pasta CD (precisa do clique do usuario)
     case 'teste':
       return faseTeste();
     case 'vazias':
@@ -235,8 +246,13 @@ async function faseEnumerar() {
     maxPasta: C.MAX_PASTA,
   });
   // Limpa resto de uma enumeracao interrompida antes de gravar a nova.
-  const velhas = Object.keys(await chrome.storage.local.get(null)).filter((k) => k.startsWith('st:'));
+  const velhas = Object.keys(await chrome.storage.local.get(null)).filter(
+    (k) => k.startsWith('st:') || k === 'rel' || k === 'disco' || k === 'dif',
+  );
   if (velhas.length) await chrome.storage.local.remove(velhas);
+  S.rel = null;
+  S.disco = null;
+  S.dif = null;
   S.st.clear();
   S.idx.clear();
   const novos = {};
@@ -254,7 +270,7 @@ async function faseEnumerar() {
   };
   S.m1 = m;
   await chrome.storage.local.set({ m1: compactar(m), plano: S.plano, ...novos });
-  S.ctl.fase = 'teste';
+  S.ctl.fase = S.ctl.adotar ? 'adotando' : 'teste';
   S.ctl.rodada = 0;
   S.ctl.teste = null;
   await salvarAgora();
@@ -269,7 +285,8 @@ async function faseEnumerar() {
   mensagem(
     `Fase 1 ok: ${m.totais.pastas} pastas, ${m.totais.arquivos} arquivos, ${m.ignorados.length} ignorados ` +
       `(.aspx/.one/.url). Estado ocupa ${(uso / 1048576).toFixed(1)} MB do storage.` +
-      (uso > 9 * 1048576 ? ' ATENCAO: perto do limite de 10 MB.' : ''),
+      (uso > 9 * 1048576 ? ' ATENCAO: perto do limite de 10 MB.' : '') +
+      (S.ctl.adotar ? ' Agora lendo a pasta CD existente no disco...' : ''),
   );
   deNovo = true;
 }
@@ -1210,12 +1227,26 @@ async function gravarRelatorio(nome, obj) {
       saveAs: false,
     });
     const it = await esperarDownload(id, 120_000);
-    if (it && it.state === 'complete') return true;
+    if (it && it.state === 'complete') {
+      descobrirRaiz(it.filename, nome);
+      return true;
+    }
     mensagem(`Nao consegui gravar ${C.RAIZ_LOCAL}/${nome}: ${it ? it.error || it.state : 'sem resposta'}`);
   } catch (e) {
     mensagem(`Nao consegui gravar ${C.RAIZ_LOCAL}/${nome}: ${e.message}`);
   }
   return false;
+}
+
+/** Pasta de Downloads a partir de um relatorio gravado (quando nenhum arquivo foi baixado ainda). */
+function descobrirRaiz(real, nome) {
+  if (S.ctl.raiz != null || !real) return;
+  const sufixo = S.norm(C.RAIZ_LOCAL + '/' + nome);
+  const n = S.norm(real);
+  if (!n.endsWith('/' + sufixo)) return;
+  S.ctl.raiz = n.slice(0, n.length - sufixo.length);
+  S.ctl.raizExibicao = String(real).replace(/\\/g, '/').normalize('NFC').slice(0, S.ctl.raiz.length);
+  sujarCtl();
 }
 
 function relatorioRenomeados() {
@@ -1375,7 +1406,49 @@ async function gravarRelatoriosConferencia(conf, dif, final) {
     arquivos: faltando,
   });
   await gravarRelatorio('_renomeados.json', relatorioRenomeados());
+  await salvarRelatorioVisual({ agora, final, ver, conf, faltando, zero, versaoNova, bytesOk, dif });
   return ver;
+}
+
+/** Resumo para o popup: o mesmo conteudo de _conferencia.json, compacto. */
+async function salvarRelatorioVisual({ agora, final, ver, conf, faltando, zero, versaoNova, bytesOk, dif }) {
+  const total = S.m1.arquivos.length;
+  const fb = faltando.filter((f) => f.classe === 'faltou_baixar').length;
+  let viaDisco = 0;
+  for (const r of conf.resultados.values()) if (r.viaDisco) viaDisco++;
+  const tab = R.linhasVisuais({ manifest: S.m1, linhas: conf.linhas, resultados: conf.resultados });
+  const vaz = relatorioVazias();
+  S.rel = {
+    em: agora,
+    final,
+    veredito: ver,
+    alvo: S.m1.pastaAlvo,
+    pastaLocal: S.ctl.raizExibicao ? S.ctl.raizExibicao + C.RAIZ_LOCAL : null,
+    arquivos: {
+      esperado: total,
+      conferidos: total - faltando.length,
+      faltando: faltando.length,
+      faltouBaixar: fb,
+      mudouNaOrigem: faltando.length - fb,
+      zero: zero.length,
+      versaoNova,
+      viaDisco,
+    },
+    bytes: { esperado: S.m1.totais.bytes, obtido: bytesOk },
+    pastas: { total: conf.linhas.length, ...tab.contagem },
+    extras: conf.extras.length,
+    vazias: { ...vaz.totais, keep: vaz.placeholderKeep.funciona, comando: vaz.comandoPowerShell },
+    snapshot2: final ? Boolean(dif) : null,
+    mudancas: dif ? dif.totais : null,
+    faltandoLista: faltando.slice(0, 300).map((f) => ({ r: f.relPath, c: f.classe, m: f.detalhe || f.motivo })),
+    zeroLista: zero.slice(0, 50).map((z) => z.relPath),
+    linhas: tab.linhas,
+  };
+  try {
+    await chrome.storage.local.set({ rel: S.rel });
+  } catch (e) {
+    console.error('rel', e);
+  }
 }
 
 async function faseConferir() {
@@ -1427,6 +1500,8 @@ async function faseSnapshot2() {
     });
     const m2 = montarManifesto({ ...r, geradoEm: new Date().toISOString() });
     dif = diffSnapshots(S.m1, m2);
+    S.dif = dif;
+    await chrome.storage.local.set({ dif });
     await gravarRelatorio('_mudancas.json', dif);
   } catch (e) {
     if (e instanceof SP.Interrompido) throw e;
@@ -1440,6 +1515,192 @@ async function faseSnapshot2() {
   c.concluidoEm = new Date().toISOString();
   mensagem('Concluido. Relatorios em ' + (c.raizExibicao ? c.raizExibicao : '') + C.RAIZ_LOCAL + '/_*.json');
   await salvarAgora();
+}
+
+// ---------------------------------------------------------------- disco (pasta CD lida de verdade)
+
+const esperadoDe = (rel) => {
+  const st = S.st.get(rel);
+  return st && st.tamanhoOrigem != null ? st.tamanhoOrigem : S.idx.get(rel).size;
+};
+
+/**
+ * Recebe a varredura da pasta CD feita por uma pagina da extensao (so nomes e tamanhos)
+ * e confronta com a arvore original.
+ *  modo 'adotar':    continuar uma copia anterior. Logo depois da Fase 1: o que ja esta no
+ *                    disco com caminho e tamanho certos vira "feito" sem baixar de novo.
+ *  modo 'verificar': conferencia final no disco. Divergencia volta para "falhou" e entra
+ *                    em nova rodada (baixada por cima, sem criar "arquivo (1)").
+ */
+async function aplicarDisco({ modo, varredura, pasta }) {
+  const c = S.ctl;
+  if (!S.m1) return { erro: 'Ainda nao ha arvore original (Fase 1) para comparar.' };
+  if (!varredura || !Array.isArray(varredura.arquivos) || !Array.isArray(varredura.pastas)) {
+    return { erro: 'Leitura do disco invalida.' };
+  }
+  if (modo === 'adotar' && c.fase !== 'adotando') return { erro: 'Nao ha copia anterior esperando leitura.' };
+  if (modo === 'verificar' && !(c.fase === 'concluido' || c.fase === 'aguardando' || c.pausado)) {
+    return { erro: 'Verificar no disco fica disponivel com a rodada pausada, entre rodadas ou no fim.' };
+  }
+  const cmp = compararComDisco({
+    manifest: S.m1,
+    localDe,
+    pastaLocalDe,
+    esperadoDe,
+    varredura,
+    norm: S.norm,
+  });
+  const agora = new Date().toISOString();
+  let adotados = 0;
+  let pendentes = 0;
+  let divergentes = 0;
+  let recuperados = 0;
+  for (const a of S.m1.arquivos) {
+    const rel = a.relPath;
+    const st = S.st.get(rel);
+    const r = cmp.porArquivo.get(rel);
+    if (!st || st.status === 'baixando' || S.emVoo.has(rel)) continue;
+    if (modo === 'adotar') {
+      if (r.ok) {
+        Object.assign(st, { status: 'feito', adotado: true, bytes: r.bytes, tent: 0, dlId: null });
+        for (const k of ['motivo', 'erro', 'sobrescrever', 'real']) delete st[k];
+        adotados++;
+      } else {
+        // O que esta errado ou falta e baixado por cima: a pasta e de uma copia nossa.
+        Object.assign(st, { status: 'pendente', sobrescrever: true });
+        pendentes++;
+      }
+      sujar(rel);
+      continue;
+    }
+    if (st.status === 'feito' && !r.ok) {
+      if (st.dlId != null) await descartarDownload(st.dlId);
+      st.dlId = null;
+      delete st.real;
+      delete st.adotado;
+      st.tent = 0; // estava "feito": prova nova, credito novo de tentativas
+      delete st.definitivo;
+      st.sobrescrever = true;
+      registrarFalha(
+        rel,
+        'disco_' + r.tipo,
+        r.tipo === 'ausente' ? `nao existe em ${C.RAIZ_LOCAL}/${r.local}` : `no disco ${r.bytes} bytes, esperado ${r.esperado}`,
+      );
+      divergentes++;
+    } else if (st.status !== 'feito' && r.ok && !st.definitivo) {
+      // Esta no disco com caminho e tamanho certos (ex.: historico do Chrome apagado).
+      Object.assign(st, { status: 'feito', adotado: true, bytes: r.bytes, dlId: null });
+      for (const k of ['motivo', 'erro', 'sobrescrever', 'real']) delete st[k];
+      sujar(rel);
+      recuperados++;
+    }
+  }
+  S.disco = resumoDisco({ cmp, modo, pasta, agora, adotados, pendentes, divergentes, recuperados });
+  await chrome.storage.local.set({ disco: S.disco });
+  await gravarRelatorio('_verificacao_disco.json', relatorioDisco({ cmp, modo, pasta, agora }));
+
+  if (modo === 'adotar') {
+    c.adocao = { em: agora, pasta: pasta || null, adotados, pendentes };
+    c.fase = 'teste';
+    c.teste = null;
+    mensagem(
+      `Copia anterior lida: ${adotados} arquivo(s) ja estavam certos no disco e foram aproveitados; ` +
+        `${pendentes} para baixar.`,
+    );
+  } else if (divergentes > 0) {
+    c.rodada++;
+    c.feitosNaRodada = 0;
+    c.fase = 'baixando';
+    c.proximaRodadaEm = null;
+    c.veredito = '';
+    montarFila();
+    mensagem(`Disco: ${divergentes} divergencia(s) voltaram para "falhou". Rodada ${c.rodada} baixando por cima.`);
+  } else if (recuperados > 0) {
+    c.fase = 'conferindo';
+    c.proximaRodadaEm = null;
+    mensagem(`Disco: ${recuperados} arquivo(s) achados no disco com o tamanho certo. Reconferindo...`);
+  } else {
+    mensagem(
+      cmp.resumo.ok
+        ? `Disco conferido: ${cmp.resumo.arquivos.ok}/${cmp.resumo.arquivos.esperado} arquivos no lugar e com o tamanho exato.`
+        : `Disco conferido: faltam ${cmp.resumo.arquivos.ausentes + cmp.resumo.arquivos.tamanho} arquivo(s) que ja estavam em falha.`,
+    );
+  }
+  await salvarAgora();
+  avancar();
+  return { ok: true, resumo: cmp.resumo, adotados, pendentes, divergentes, recuperados };
+}
+
+function resumoDisco({ cmp, modo, pasta, agora, adotados, pendentes, divergentes, recuperados }) {
+  const difIdx = R.indexarDiff(S.dif);
+  const problemas = [];
+  for (const a of S.m1.arquivos) {
+    const r = cmp.porArquivo.get(a.relPath);
+    if (r.ok) continue;
+    const cl = R.classificarFalta({ a, st: S.st.get(a.relPath), dif: difIdx });
+    problemas.push({ r: a.relPath, t: r.tipo, c: cl.classe, l: r.local, b: r.bytes, e: r.esperado });
+  }
+  const tab = R.linhasVisuaisDisco(cmp.linhas);
+  return {
+    em: agora,
+    modo,
+    pasta: pasta || null,
+    rodada: S.ctl.rodada,
+    resumo: cmp.resumo,
+    acoes: { adotados, pendentes, divergentes, recuperados },
+    pastas: tab.contagem,
+    problemas: problemas.slice(0, 300),
+    extras: cmp.extras.slice(0, 200),
+    incompletos: cmp.incompletos.slice(0, 100),
+    pastasExtras: cmp.pastasExtras.slice(0, 100),
+    linhas: tab.linhas,
+  };
+}
+
+function relatorioDisco({ cmp, modo, pasta, agora }) {
+  const difIdx = R.indexarDiff(S.dif);
+  const problemas = [];
+  for (const a of S.m1.arquivos) {
+    const r = cmp.porArquivo.get(a.relPath);
+    if (r.ok) continue;
+    const cl = R.classificarFalta({ a, st: S.st.get(a.relPath), dif: difIdx });
+    problemas.push({
+      relPath: a.relPath,
+      local: C.RAIZ_LOCAL + '/' + r.local,
+      problema: r.tipo === 'ausente' ? 'nao_existe_no_disco' : 'tamanho_divergente',
+      bytesNoDisco: r.bytes != null ? r.bytes : null,
+      bytesEsperados: r.esperado,
+      classe: cl.classe,
+      detalhe: cl.detalhe,
+    });
+  }
+  return {
+    geradoEm: agora,
+    modo,
+    pastaLida: pasta || null,
+    limite: LIMITE_DISCO,
+    resumo: cmp.resumo,
+    problemas,
+    arquivosForaDoManifest: cmp.extras,
+    downloadsIncompletos: cmp.incompletos,
+    pastasForaDoManifest: cmp.pastasExtras,
+    pastas: cmp.linhas.map((l) => ({
+      relPath: l.relPath,
+      local: l.local,
+      existe: l.existe,
+      arquivos: l.arquivos,
+      subpastas: l.subpastas,
+      bytes: l.bytes,
+      faltando: l.faltando,
+      subpastasFaltando: l.subpastasFaltando,
+      ok: l.ok,
+      soPastaVazia: l.soVazia,
+    })),
+    observacao:
+      'Comparacao feita lendo a pasta CD no disco (File System Access, somente leitura). Arquivos ' +
+      'comparados pelo caminho local (ver _renomeados.json) e pelo tamanho exato em bytes. ' +
+      'CD/_*.json e .keep ignorados. Pasta sem arquivo so existe se criada a mao.',
+  };
 }
 
 // ---------------------------------------------------------------- retomada
@@ -1556,16 +1817,20 @@ async function pausar(texto) {
   await salvarAgora();
 }
 
-async function cmdIniciar() {
+async function cmdIniciar({ adotar = false } = {}) {
   const c = S.ctl;
   if (c.fase === 'bloqueado' && c.bloqueio === 'config') return { erro: c.mensagem };
   if (c.fase === 'ocioso') {
     if (!(await garantirPorta())) {
       return {
-        erro: 'Abra (ou recarregue) uma pagina de fanjasadvogados.sharepoint.com e clique Iniciar de novo.',
+        erro: 'Abra (ou recarregue) uma pagina de fanjasadvogados.sharepoint.com, faca login e tente de novo.',
       };
     }
-    Object.assign(c, ctlInicial(), { fase: 'enumerando', iniciadoEm: new Date().toISOString() });
+    Object.assign(c, ctlInicial(), {
+      fase: 'enumerando',
+      iniciadoEm: new Date().toISOString(),
+      adotar: Boolean(adotar),
+    });
     mensagem('Fase 1: espelhando a arvore original...');
   } else if (c.fase === 'bloqueado') {
     if (!S.m1) c.fase = 'enumerando';
@@ -1591,6 +1856,21 @@ async function cmdIniciar() {
   }
   await salvarAgora();
   avancar();
+  return { ok: true };
+}
+
+/** Estado salvo e de outra pasta (config mudou): descarta o estado. Nao toca no disco. */
+async function cmdDescartar() {
+  const c = S.ctl;
+  if (!(c.fase === 'bloqueado' && c.bloqueio === 'config')) {
+    return { erro: 'So e possivel descartar o estado quando ele e de outra pasta.' };
+  }
+  await chrome.storage.local.clear();
+  Object.assign(S, { m1: null, plano: null, rel: null, disco: null, dif: null, fila: [] });
+  for (const k of ['idx', 'st', 'porDl', 'progresso']) S[k].clear();
+  S.emVoo.clear();
+  S.ctl = ctlInicial();
+  await salvarAgora();
   return { ok: true };
 }
 
@@ -1657,6 +1937,7 @@ function status() {
   let feitos = 0;
   let bytes = 0;
   const falhas = [];
+  const difIdx = R.indexarDiff(S.dif);
   for (const a of (S.m1 && S.m1.arquivos) || []) {
     const st = S.st.get(a.relPath);
     if (!st) continue;
@@ -1664,13 +1945,24 @@ function status() {
       feitos++;
       bytes += st.bytes || 0;
     } else if (st.status === 'falhou') {
-      falhas.push({ relPath: a.relPath, motivo: st.motivo, erro: st.erro, tentativas: st.tent || 0 });
+      const classe = R.classificarFalta({ a, st, dif: difIdx }).classe;
+      falhas.push({ relPath: a.relPath, motivo: st.motivo, erro: st.erro, tentativas: st.tent || 0, classe });
     }
   }
   return {
     fase: c.fase,
+    bloqueio: c.bloqueio || null,
     pausado: c.pausado,
     mensagem: c.mensagem,
+    alvo: C.PASTA_ALVO,
+    raizLocal: C.RAIZ_LOCAL,
+    pastaLocal: c.raizExibicao ? c.raizExibicao + C.RAIZ_LOCAL : null,
+    adotar: Boolean(c.adotar),
+    adocao: c.adocao || null,
+    iniciadoEm: c.iniciadoEm,
+    concluidoEm: c.concluidoEm,
+    relEm: S.rel ? S.rel.em : null,
+    discoEm: S.disco ? S.disco.em : null,
     veredito: c.veredito,
     rodada: c.rodada,
     feitos,
@@ -1688,6 +1980,7 @@ function status() {
     qtdFalhas: falhas.length,
     falhas: falhas.slice(0, 500),
     maxTentativas: C.MAX_TENTATIVAS,
+    simultaneos: C.SIMULTANEOS,
   };
 }
 
@@ -1703,7 +1996,13 @@ chrome.runtime.onMessage.addListener((m, remetente, responder) => {
       case 'status':
         return status();
       case 'iniciar':
-        return cmdIniciar();
+        return cmdIniciar({ adotar: Boolean(m.adotar) });
+      case 'descartar':
+        return cmdDescartar();
+      case 'relatorio':
+        return { rel: S.rel, disco: S.disco };
+      case 'disco':
+        return aplicarDisco(m);
       case 'pausar':
         await pausar('Pausado pelo usuario.');
         return { ok: true };

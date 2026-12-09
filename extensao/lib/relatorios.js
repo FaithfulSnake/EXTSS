@@ -164,3 +164,74 @@ export function veredito({ total, conferidos, faltando, dif, versaoNova = 0, sna
     (snapshot2 ? '' : ' (snapshot 2 nao rodou)')
   );
 }
+
+/**
+ * Linhas compactas da tabela por pasta para o popup. Cada pasta ganha um estado:
+ *  ok     arquivos, subpastas e bytes batem
+ *  vazia  so falta pasta sem arquivo (o Chrome nao cria pasta vazia; criar a mao)
+ *  origem so diverge por arquivo que mudou na origem durante a rodada (veio a versao nova)
+ *  falta  falta arquivo, subpasta com conteudo ou bytes
+ * linhas: saida de tabelaPorPasta. resultados: Map relPath -> conferirArquivo.
+ */
+export function linhasVisuais({ manifest, linhas, resultados }) {
+  const tem = subarvoreComArquivo(manifest);
+  const porRel = new Map(linhas.map((l) => [l.relPath, l]));
+  const faltaComConteudo = new Map();
+  for (const p of manifest.pastas) {
+    if (p.relPath === '') continue;
+    const l = porRel.get(p.relPath);
+    if (l && !l.existeLocal && tem.get(p.relPath)) {
+      const pai = dirname(p.relPath);
+      faltaComConteudo.set(pai, (faltaComConteudo.get(pai) || 0) + 1);
+    }
+  }
+  const deltaVersao = new Map();
+  for (const a of manifest.arquivos) {
+    const r = resultados.get(a.relPath);
+    if (r && r.ok && r.versaoNova) {
+      const d = dirname(a.relPath);
+      deltaVersao.set(d, (deltaVersao.get(d) || 0) + (r.bytes - a.size));
+    }
+  }
+  const cont = { ok: 0, vazia: 0, origem: 0, falta: 0 };
+  const saida = linhas.map((l) => {
+    const arqOk = l.arquivos.obtido === l.arquivos.esperado;
+    const subOk = l.subpastas.obtido === l.subpastas.esperado;
+    const bytesOk = l.bytes.obtido === l.bytes.esperado;
+    let estado;
+    if (l.ok && !l.existeLocal && l.relPath !== '') estado = 'vazia'; // 0 de 0 bate, mas a pasta nao existe
+    else if (l.ok) estado = 'ok';
+    else if (arqOk && subOk && l.bytes.obtido - (deltaVersao.get(l.relPath) || 0) === l.bytes.esperado) estado = 'origem';
+    else if (arqOk && (bytesOk || l.bytes.obtido - (deltaVersao.get(l.relPath) || 0) === l.bytes.esperado) && !faltaComConteudo.get(l.relPath)) {
+      estado = 'vazia';
+    } else estado = 'falta';
+    cont[estado]++;
+    return linhaCompacta(l, estado, l.existeLocal);
+  });
+  return { linhas: saida, contagem: cont };
+}
+
+/** Linhas do disco (compararComDisco) no mesmo formato compacto. */
+export function linhasVisuaisDisco(linhasDisco) {
+  const cont = { ok: 0, vazia: 0, origem: 0, falta: 0 };
+  const saida = linhasDisco.map((l) => {
+    const estado = l.ok ? 'ok' : l.soVazia ? 'vazia' : 'falta';
+    cont[estado]++;
+    return linhaCompacta(l, estado, l.existe);
+  });
+  return { linhas: saida, contagem: cont };
+}
+
+function linhaCompacta(l, estado, existe) {
+  const o = {
+    r: l.relPath,
+    e: estado,
+    a: [l.arquivos.esperado, l.arquivos.obtido],
+    p: [l.subpastas.esperado, l.subpastas.obtido],
+    b: [l.bytes.esperado, l.bytes.obtido],
+  };
+  if (l.local != null && l.local !== l.relPath) o.l = l.local;
+  if (!existe) o.x = 0;
+  if (l.faltando && l.faltando.length) o.f = l.faltando.slice(0, 20);
+  return o;
+}
