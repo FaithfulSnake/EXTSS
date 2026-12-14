@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "Rival de downloads (so para teste)",
+  "version": "1.0.0",
+  "description": "Imita gerenciadores de download que decidem o nome de todo download. So existe no teste E2E.",
+  "permissions": ["downloads", "storage"],
+  "background": { "service_worker": "rival.js" }
+}

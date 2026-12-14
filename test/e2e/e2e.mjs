@@ -1,7 +1,9 @@
 // Teste ponta a ponta: Chromium real + extensao + SharePoint simulado em HTTPS.
 // Cobre: teste obrigatorio de arvore, 3 simultaneos, 429 com Retry-After, 403, 500,
 // tamanho divergente, arquivo movido/removido/modificado no meio, Chrome fechado e
-// reaberto no meio da rodada, conferencia, snapshot 2 e todos os relatorios.
+// reaberto no meio da rodada, conferencia, snapshot 2 e todos os relatorios. Tambem a
+// disputa pelo nome dos downloads: rival que decide o nome de tudo (antes e depois da
+// Mirrorpoint) e vizinho que baixa em subpasta (a Mirrorpoint nao pode apagar o nome dele).
 // Uso: node test/e2e/e2e.mjs   (CHROME=/caminho/do/chrome para outro binario)
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -19,6 +21,12 @@ const TMP = fs.mkdtempSync(path.join(process.env.E2E_TMP || os.tmpdir(), 'espelh
 const DL = path.join(TMP, 'Downloads');
 const UD = path.join(TMP, 'perfil');
 const EXT = path.join(TMP, 'extensao');
+// Extensao rival que decide o nome de todo download (como gerenciadores de download fazem).
+// Carregada ANTES da Mirrorpoint, por padrao em todas as etapas. E2E_RIVAL=0 desliga.
+const RIVAL = process.env.E2E_RIVAL === '0' ? null : path.join(TMP, 'rival');
+const EXTS = RIVAL ? `${RIVAL},${EXT}` : EXT;
+// Outra extensao que baixa em subpasta (sem ouvinte de nome): a Mirrorpoint nao pode apagar o nome dela.
+const VIZINHO = path.join(TMP, 'vizinho');
 const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
 const logChrome = fs.createWriteStream(path.join(TMP, 'chrome.log'));
 const processos = new Set(); // todo Chrome lancado; morto no fim mesmo se o teste falhar
@@ -32,6 +40,8 @@ function passo(t) {
 
 function prepararExtensao() {
   fs.cpSync(path.join(RAIZ_REPO, 'extensao'), EXT, { recursive: true });
+  if (RIVAL) fs.cpSync(path.join(RAIZ_REPO, 'test/e2e/rival'), RIVAL, { recursive: true });
+  fs.cpSync(path.join(RAIZ_REPO, 'test/e2e/vizinho'), VIZINHO, { recursive: true });
   // Esperas curtas so na copia de teste (producao: 30s, 2min, 5min, 10min).
   const cfg = path.join(EXT, 'lib/config.js');
   let s = fs.readFileSync(cfg, 'utf8');
@@ -136,13 +146,13 @@ class Cdp {
   }
 }
 
-async function lancarChrome(portaSp, portaDebug) {
+async function lancarChrome(portaSp, portaDebug, { ud = UD, exts = EXTS } = {}) {
   const ocupada = await fetch(`http://127.0.0.1:${portaDebug}/json/version`).then(() => true, () => false);
   assert.ok(!ocupada, `porta ${portaDebug} ja tem um Chrome (sobra de outra execucao?): feche-o antes`);
   const proc = spawn(CHROME, [
     '--headless=new', '--no-sandbox', '--no-first-run', '--no-default-browser-check',
-    `--user-data-dir=${UD}`,
-    `--load-extension=${EXT}`, `--disable-extensions-except=${EXT}`,
+    `--user-data-dir=${ud}`,
+    `--load-extension=${exts}`, `--disable-extensions-except=${exts}`,
     '--disable-features=DisableLoadExtensionCommandLineSwitch',
     `--host-resolver-rules=MAP fanjasadvogados.sharepoint.com 127.0.0.1:${portaSp}`,
     '--ignore-certificate-errors',
@@ -293,6 +303,7 @@ async function main() {
   pg = await abrirPaginas(ch);
   s = await esperar(ch, pg, (x) => x.fase === 'concluido', 'concluir', 240_000);
   const depois = await storageDe(ch, pg);
+  const sugeridosRival = RIVAL ? await lerRival(ch) : null;
   await fecharChrome(ch);
 
   passo('4. Conferencias');
@@ -312,6 +323,13 @@ async function main() {
   ok(dls.filter((e) => e.status === 200).every((e) => /FedAuth=sessao-ok/.test(e.cabecalhos.cookie || '')), 'downloads feitos com a sessao do usuario (cookie)');
   const semCookie = dls.filter((e) => !/FedAuth=sessao-ok/.test(e.cabecalhos.cookie || ''));
   ok(semCookie.every((e) => e.t > tFechou) && semCookie.length <= 3, `so ${semCookie.length} download(s) sem cookie, logo apos reabrir o Chrome (cookie de sessao some)`);
+
+  // Nenhum nome trocado a toa (fechar o Chrome no meio nao e "nome recusado pelo sistema").
+  const recusados = ler('_renomeados.json').detalhes.filter((x) => x.motivos.includes('nome_recusado_pelo_sistema'));
+  ok(recusados.length === 0, `nenhum arquivo renomeado por "nome recusado" (${recusados.map((x) => x.original).join(', ')})`);
+
+  // Outra extensao decidindo o nome de todo download (o caso do Edge): a Mirrorpoint vence.
+  if (RIVAL) ok(sugeridosRival >= 20, `rival decidiu o nome de ${sugeridosRival} downloads, e mesmo assim a arvore saiu certa`);
 
   // Teste obrigatorio
   ok(ctl.teste.status === 'aprovado' && ctl.teste.resultado.every((r) => r.profundidade >= 2), 'teste: 3 arquivos em 2 niveis de subpasta, aprovado');
@@ -416,6 +434,8 @@ async function main() {
 
   await etapaDisco({ portaSp, log, f, CD, ok, veredito: s.veredito });
   await etapaReinstalar({ portaSp, log, f, CD, ok });
+  await etapaRivalMaisNova({ portaSp, ok });
+  await etapaVizinho({ portaSp, ok });
   servidor.close();
 
   console.log(`\nE2E OK. ${log.length} requisicoes, ${log.filter((e) => e.caminho.includes('download.aspx')).length} downloads.`);
@@ -558,6 +578,151 @@ async function etapaReinstalar({ portaSp, log, f, CD, ok }) {
   const todos = lerCD(CD).arquivos.map(([c]) => c);
   ok(!todos.some((x) => /\(\d+\)\.[^/]*$/.test(x)), 'nenhum "(1)": o que faltava foi gravado por cima');
   ok(st.rel.arquivos.viaDisco === 58, 'relatorio conta os arquivos conferidos pelo disco');
+  await fecharChrome(ch);
+}
+
+// ------------------------------------------------------------ outra extensao decide o nome
+
+/** Quantos nomes a extensao rival decidiu (ela conta no proprio storage). */
+async function lerRival(ch) {
+  const pag = await ch.cdp.abrir(`chrome-extension://${idExtensao(RIVAL)}/estado.html`);
+  for (let i = 0; i < 50; i++) {
+    const n = await ch.cdp
+      .avaliar(pag.sessionId, 'chrome.storage.local.get({ sugeridos: 0 }).then((x) => x.sugeridos)')
+      .catch(() => null);
+    if (n != null) return n;
+    await dormir(100);
+  }
+  return null;
+}
+
+async function etapaRivalMaisNova({ portaSp, ok }) {
+  if (!RIVAL) return;
+  passo('7. Extensao rival instalada DEPOIS da Mirrorpoint: teste reprova com a causa, sem deixar lixo; Mirrorpoint recarregada: aprova');
+  const base = fs.mkdtempSync(path.join(TMP, 'rival-mais-nova-'));
+  const dl = path.join(base, 'Downloads');
+  const ud = path.join(base, 'perfil');
+  fs.mkdirSync(path.join(ud, 'Default'), { recursive: true });
+  fs.mkdirSync(dl, { recursive: true });
+  fs.writeFileSync(
+    path.join(ud, 'Default', 'Preferences'),
+    JSON.stringify({
+      download: { default_directory: dl, prompt_for_download: false, directory_upgrade: true },
+      extensions: { ui: { developer_mode: true } }, // como o usuario que carregou a extensao descompactada
+    }),
+  );
+  const soltos = () => fs.readdirSync(dl, { withFileTypes: true }).filter((d) => d.isFile()).map((d) => d.name);
+
+  // Carregada depois, a rival e a mais nova e vence a disputa pelo nome.
+  let ch = await lancarChrome(portaSp, 9356, { ud, exts: `${EXT},${RIVAL}` });
+  let pg = await abrirPaginas(ch);
+  let r = await ch.cdp.avaliar(pg.popup.sessionId, "chrome.runtime.sendMessage({tipo:'iniciar'})");
+  assert.deepEqual(r, { ok: true }, JSON.stringify(r));
+  const s1 = await esperar(ch, pg, (x) => x.fase === 'bloqueado' || x.feitos > 0, 'o teste reprovar', 120_000);
+  ok(s1.fase === 'bloqueado' && s1.teste === 'reprovado', 'rival mais nova: teste obrigatorio reprovado, nada da rodada cheia baixado');
+  ok(
+    /outra extensao decidiu o nome dos downloads/.test(s1.mensagem) &&
+      /aviso no cartao da Mirrorpoint/.test(s1.mensagem) &&
+      /Recarregar na Mirrorpoint/.test(s1.mensagem),
+    'a mensagem diz a causa, onde ver qual extensao foi e o que fazer',
+  );
+  ok(soltos().length === 0, `nenhuma copia solta em Downloads (${soltos().join(', ')})`);
+  // O que a mensagem promete: o cartao da Mirrorpoint em chrome://extensions nomeia a vencedora.
+  const avisos = await avisosDaExtensao(ch, 'Mirrorpoint');
+  ok(
+    avisos.some((a) => a.includes('Rival de downloads (so para teste)')),
+    `chrome://extensions: o cartao da Mirrorpoint avisa qual extensao decidiu o nome (${JSON.stringify(avisos[0] || '').slice(0, 160)})`,
+  );
+  await esperar(ch, pg, (x) => x.ouvindoNomes === false, 'a Mirrorpoint bloqueada sair da escolha de nomes', 20_000);
+  ok(true, 'bloqueada, a Mirrorpoint deixa de ouvir a escolha de nomes');
+  await fecharChrome(ch);
+
+  // "Recarregar na Mirrorpoint": ela volta a ser a mais nova; Iniciar refaz o teste.
+  ch = await lancarChrome(portaSp, 9357, { ud, exts: `${RIVAL},${EXT}` });
+  pg = await abrirPaginas(ch);
+  r = await ch.cdp.avaliar(pg.popup.sessionId, "chrome.runtime.sendMessage({tipo:'iniciar'})");
+  assert.deepEqual(r, { ok: true }, JSON.stringify(r));
+  await esperar(ch, pg, (x) => x.teste === 'aprovado', 'o teste aprovar', 120_000);
+  await ch.cdp.avaliar(pg.popup.sessionId, "chrome.runtime.sendMessage({tipo:'pausar'})");
+  const st = await storageDe(ch, pg);
+  ok(st.ctl.teste.resultado.every((x) => x.real.replace(/\\/g, '/').endsWith('/' + x.pedido)), 'Mirrorpoint mais nova: os 3 arquivos do teste na arvore certa');
+  ok(soltos().length === 0, `continua sem copia solta em Downloads (${soltos().join(', ')})`);
+  await fecharChrome(ch);
+}
+
+/** Avisos que chrome://extensions mostra no cartao da extensao (ex.: disputa pelo nome de um download). */
+async function avisosDaExtensao(ch, nome) {
+  const pag = await ch.cdp.abrir('chrome://extensions');
+  for (let i = 0; i < 50; i++) {
+    const lista = await ch.cdp
+      .avaliar(
+        pag.sessionId,
+        'chrome.developerPrivate.getExtensionsInfo({ includeDisabled: true })' +
+          '.then((l) => l.map((e) => ({ nome: e.name, avisos: e.runtimeWarnings || [] })))',
+      )
+      .catch(() => null);
+    if (lista) {
+      await ch.cdp.enviar('Target.closeTarget', { targetId: pag.targetId }).catch(() => {});
+      return (lista.find((e) => e.nome.startsWith(nome)) || { avisos: [] }).avisos;
+    }
+    await dormir(200);
+  }
+  throw new Error('chrome://extensions nao respondeu');
+}
+
+// ------------------------------------------------------------ download de outra extensao
+
+/** O vizinho baixa `url` pedindo `nome` (com subpasta); devolve o caminho relativo a `dl` e o tempo. */
+async function baixarComoVizinho(ch, dl, nome, url = 'data:text/plain,vizinho') {
+  const q = `nome=${encodeURIComponent(nome)}&url=${encodeURIComponent(url)}`;
+  const pag = await ch.cdp.abrir(`chrome-extension://${idExtensao(VIZINHO)}/baixar.html?${q}`);
+  try {
+    for (let i = 0; i < 300; i++) {
+      const t = await ch.cdp.avaliar(pag.sessionId, 'document.title').catch(() => '...');
+      if (t && t !== '...') {
+        const r = JSON.parse(t);
+        if (r.erro) throw new Error('vizinho: ' + r.erro);
+        return { rel: path.relative(dl, r.filename).split(path.sep).join('/'), ms: r.ms, state: r.state };
+      }
+      await dormir(100);
+    }
+    throw new Error('vizinho nao terminou o download: ' + nome);
+  } finally {
+    await ch.cdp.enviar('Target.closeTarget', { targetId: pag.targetId }).catch(() => {});
+  }
+}
+
+async function etapaVizinho({ portaSp, ok }) {
+  passo('8. Outra extensao baixando em subpasta: a Mirrorpoint, mais nova, nao apaga o nome dela (parada ou rodando)');
+  const base = fs.mkdtempSync(path.join(TMP, 'vizinho-'));
+  const dl = path.join(base, 'Downloads');
+  const ud = path.join(base, 'perfil');
+  fs.mkdirSync(path.join(ud, 'Default'), { recursive: true });
+  fs.mkdirSync(dl, { recursive: true });
+  fs.writeFileSync(
+    path.join(ud, 'Default', 'Preferences'),
+    JSON.stringify({ download: { default_directory: dl, prompt_for_download: false, directory_upgrade: true } }),
+  );
+  // Sem a rival (ela troca o nome de todo download): so o vizinho, e a Mirrorpoint por ultimo.
+  const ch = await lancarChrome(portaSp, 9358, { ud, exts: `${VIZINHO},${EXT}` });
+  const pg = await abrirPaginas(ch);
+
+  await esperar(ch, pg, (x) => x.fase === 'ocioso' && x.ouvindoNomes === false, 'a Mirrorpoint parada sair da escolha de nomes', 20_000);
+  ok(true, 'parada (sem rodada), a Mirrorpoint nao ouve a escolha de nomes');
+  let r = await baixarComoVizinho(ch, dl, 'Vizinho/parada/a.txt');
+  ok(r.rel === 'Vizinho/parada/a.txt', `vizinho com a Mirrorpoint parada: gravou "${r.rel}"`);
+
+  const ini = await ch.cdp.avaliar(pg.popup.sessionId, "chrome.runtime.sendMessage({tipo:'iniciar'})");
+  assert.deepEqual(ini, { ok: true }, JSON.stringify(ini));
+  await esperar(ch, pg, (x) => x.ouvindoNomes === true && x.fase !== 'enumerando', 'a rodada comecar a baixar', 120_000);
+  r = await baixarComoVizinho(ch, dl, 'Vizinho/rodando/b.txt');
+  ok(
+    r.rel === 'Vizinho/rodando/b.txt' && r.ms < 5000,
+    `vizinho com a rodada andando: gravou "${r.rel}" em ${r.ms} ms (a Mirrorpoint se abstem, sem a espera de 15 s)`,
+  );
+  const s = await esperar(ch, pg, (x) => x.teste === 'aprovado' || x.fase === 'bloqueado', 'o teste da Mirrorpoint', 120_000);
+  ok(s.teste === 'aprovado', 'e a Mirrorpoint continua gravando os proprios arquivos na arvore');
+  await ch.cdp.avaliar(pg.popup.sessionId, "chrome.runtime.sendMessage({tipo:'pausar'})");
   await fecharChrome(ch);
 }
 

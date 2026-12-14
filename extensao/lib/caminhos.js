@@ -2,7 +2,9 @@
 // Tudo deterministico: a mesma arvore gera sempre o mesmo plano.
 import { hashCurto, dirname, basename, juntar, profundidade } from './util.js';
 
-const PROIBIDOS = /[\\/:*?"<>|]/g;
+// "%" tambem: o Chromium troca por "_" no nome pedido ao chrome.downloads.download, e o
+// nome local tem de ser o mesmo pedido e gravado.
+const PROIBIDOS = /[\\/:*?"<>|%]/g;
 // Controle, formatacao invisivel (ZWSP, soft hyphen, BOM...) e nao-caracteres: o Chrome recusa.
 const INVISIVEIS = /[\p{Cc}\p{Cf}﷐-﷯￾￿]/gu;
 // Nomes reservados do Windows (com ou sem extensao).
@@ -12,7 +14,7 @@ const EXT_RECUSADA = /\.(lnk|local|\{[^}]*\})$/i;
 
 /**
  * Sanitiza um componente (nome de pasta ou arquivo):
- * \ / : * ? " < > | viram "_", espaco e ponto no fim saem, espaco no inicio sai,
+ * \ / : * ? " < > | % viram "_", espaco e ponto no fim saem, espaco no inicio sai,
  * ponto ou til no inicio viram "_" (o Chrome recusa ".keep", "~$x").
  */
 export function sanitizarNome(nome) {

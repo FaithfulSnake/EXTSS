@@ -43,26 +43,33 @@ falha se aparecer `mode: 'readwrite'`, `createWritable`, `removeEntry`, `move()`
 `create: true` no código da extensão.
 
 As únicas coisas que a extensão apaga ficam **no disco local e no histórico de downloads do
-Chrome**, sempre pelo `chrome.downloads`. São elas:
+navegador**, sempre pelo `chrome.downloads` e só em downloads feitos por ela mesma. São elas:
 
 - a cópia local de um arquivo que chegou com tamanho errado (`chrome.downloads.removeFile`);
+- a cópia que caiu **fora** da pasta pedida, solta em Downloads (ver "Quem decide o nome do
+  arquivo" abaixo);
 - a entrada de histórico de um download cancelado por ela mesma.
 
 ## Instalação
 
-1. Copie a pasta `extensao/` para um lugar fixo do computador. O Chrome lê os arquivos dali
-   sempre; não apague nem mova a pasta depois.
-2. Abra `chrome://extensions`, ligue o **Modo do desenvolvedor** (canto superior direito) e
-   clique em **Carregar sem compactação**. Escolha a pasta `extensao`.
-3. Em `chrome://settings/downloads`, desligue **"Perguntar onde salvar cada arquivo antes de
-   fazer download"**. Anote a pasta de download; o `CD` vai ser criado dentro dela.
-4. Desative, durante a rodada, outras extensões que mexem em downloads (gerenciadores de
-   download, renomeadores e similares). Elas podem gravar fora da árvore.
-5. Abra (ou **recarregue**, se já estava aberta) uma página de
+Funciona no Chrome e no Microsoft Edge (116 ou mais novo). Onde aparece `chrome://`, no Edge
+é `edge://`.
+
+1. Copie a pasta `extensao/` para um lugar fixo do computador. O navegador lê os arquivos
+   dali sempre; não apague nem mova a pasta depois.
+2. Abra `chrome://extensions` (ou `edge://extensions`), ligue o **Modo do desenvolvedor** e
+   clique em **Carregar sem compactação** (no Edge, **Carregar descompactada**). Escolha a
+   pasta `extensao`.
+3. Em `chrome://settings/downloads` (ou `edge://settings/downloads`), desligue **"Perguntar
+   onde salvar cada arquivo"**. Anote a pasta de download; o `CD` vai ser criado dentro dela.
+4. Abra (ou **recarregue**, se já estava aberta) uma página de
    `https://fanjasadvogados.sharepoint.com/sites/operacional` e faça login. O content script só
    entra em páginas carregadas depois da instalação.
 
-Chrome 116 ou mais novo.
+Outras extensões podem continuar ligadas, desde que tenham sido instaladas ou atualizadas
+**antes** da Mirrorpoint. Isso vale para qualquer extensão que "escute" downloads, mesmo que não
+seja gerenciador de downloads. Na dúvida, clique em **Recarregar** na Mirrorpoint antes de
+começar (ver "Quem decide o nome do arquivo").
 
 ## Operação
 
@@ -141,10 +148,16 @@ todo arquivo da árvore original está no disco, no caminho e com o tamanho cert
    - Registra todas as pastas, inclusive as vazias.
    - Grava `CD/_manifest.json` e uma cópia em `chrome.storage.local`.
 2. **Teste obrigatório.** Antes da rodada cheia, baixa 3 arquivos em 2 níveis de subpasta e
-   confere se o Chrome criou as subpastas, por causa da regressão do Chromium (issue
-   41487413).
-   - Se algum arquivo cair fora da árvore, a fase fica **Bloqueado** e nada mais é baixado.
-   - O popup diz o que fazer. Depois de corrigir, clique **Iniciar** para repetir o teste.
+   confere se o navegador gravou cada um no caminho pedido, por causa da regressão do
+   Chromium (issue 41487413).
+   - Se algum arquivo cair fora da árvore, a fase fica **Bloqueado** e nada mais é baixado. A
+     cópia solta é apagada.
+   - O popup diz a causa e o que fazer. Em `chrome://extensions`, o cartão da Mirrorpoint
+     mostra um aviso com o nome da extensão que decidiu o nome no lugar dela.
+   - Depois de corrigir, clique **Iniciar** para repetir o teste. As tentativas desses 3
+     arquivos são devolvidas, e as cópias soltas de tentativas anteriores que tiverem sobrado
+     em Downloads são apagadas. Se o `_manifest.json` tinha caído fora da pasta, ele é gravado
+     de novo em `CD` no fim.
 3. **Pastas vazias.** Testa um `.keep` via `data:` numa pasta vazia. Se o Chrome recusar (foi o
    que aconteceu no teste com Chromium), as pastas vazias vão para `CD/_pastas_vazias.json`
    com um comando PowerShell pronto para criá-las.
@@ -180,7 +193,10 @@ rodada continua de onde parou.
   - Se o histórico sumir, o arquivo é tratado como não conferido e baixado de novo, por cima
     da cópia antiga.
 - Não mova, renomeie nem apague nada dentro de `Downloads/CD`.
-- Não troque a pasta de download do Chrome.
+- Não troque a pasta de download do navegador.
+- Não instale nem atualize extensões no meio da rodada (ver "Quem decide o nome do
+  arquivo"). Se acontecer e a rodada pausar, clique em **Recarregar** na Mirrorpoint e em
+  **Retomar**.
 - Não clique "Cancelar" nos downloads da extensão em `chrome://downloads`. Um cancelamento
   conta como falha daquele arquivo.
 
@@ -223,7 +239,7 @@ FALTANDO 3 arquivos: faltou baixar 2 | mudou na origem 1
 | `acesso_negado_403` | O SharePoint negou o download (permissão, arquivo criptografado ou IRM). |
 | `removido_na_origem` | `GetFileById` devolveu 404: o arquivo não existe mais. Não é tentado de novo. |
 | `tamanho_divergente` | Chegou com tamanho diferente do manifest e a origem não mudou. A cópia local é descartada. |
-| `fora_da_arvore` | O Chrome gravou fora de `CD/<caminho>`. Depois de 3 seguidos, a rodada pausa. |
+| `fora_da_arvore` | O navegador gravou fora de `CD/<caminho>` (cópia solta apagada). Depois de 3 seguidos, a rodada pausa. |
 | `travado` | Ficou 10 min sem receber bytes e foi cancelado. |
 | `bloqueado_pelo_chrome` | O Chrome marcou o download como perigoso. Aceite em `chrome://downloads`. |
 | `nome_recusado_pelo_sistema` | O sistema recusou até o nome de emergência (ASCII, curto). |
@@ -236,6 +252,34 @@ FALTANDO 3 arquivos: faltou baixar 2 | mudou na origem 1
 Pontos em que a especificação deixava margem, ou em que o comportamento real do Chrome
 obrigou um caminho específico:
 
+- **Quem decide o nome do arquivo.** O `filename` do `chrome.downloads.download` é só a
+  sugestão de quem criou o download. Basta **qualquer** extensão ter um ouvinte de
+  `chrome.downloads.onDeterminingFilename` para essa sugestão se perder, mesmo que o ouvinte
+  não sugira nome nenhum. O arquivo cai solto na raiz de Downloads com o nome que o servidor
+  mandou. É o bug do Chromium [569240938](https://issues.chromium.org/issues/569240938)
+  (também [40706258](https://issues.chromium.org/issues/40706258) e
+  [41487413](https://issues.chromium.org/issues/41487413)), visto no Edge. Por isso desativar
+  só os gerenciadores de download não resolvia: a culpada pode ser uma extensão que nem
+  parece mexer em downloads.
+  - Por isso a Mirrorpoint também escuta o `onDeterminingFilename` e responde, para cada
+    download dela, o caminho e a ação de conflito planejados. Ela acha o download pelo id ou,
+    se o id ainda não chegou, pelo URL.
+  - Quando mais de uma extensão escuta, o navegador fica com a instalada ou atualizada por
+    último, mesmo que ela não sugira nome nenhum. Recarregar a Mirrorpoint em
+    `chrome://extensions` a coloca nessa posição. Se ela perder, o navegador põe no cartão
+    dela em `chrome://extensions` um aviso com o nome da extensão que ganhou.
+  - Para não fazer com os downloads dos outros o mesmo estrago, ela **se abstém de verdade**.
+    O `suggest()` vazio apagaria o nome escolhido pela outra extensão. Por isso ela responde
+    um nome inválido com `uniquify`, que o navegador descarta antes de comparar, e nada muda.
+    Isso se apoia num detalhe da implementação do Chromium, coberto pelo E2E.
+  - Ela só escuta enquanto há rodada andando ou download dela ainda sem nome. Parada,
+    concluída ou bloqueada, sai da escolha de nomes.
+  - O E2E roda com uma extensão rival que decide o nome de todo download
+    ([`test/e2e/rival`](test/e2e/rival)), nas duas ordens de instalação. Também roda com um
+    vizinho que baixa em subpasta ([`test/e2e/vizinho`](test/e2e/vizinho)), para conferir que
+    a Mirrorpoint não apaga o nome dele.
+- **Navegador fechado enquanto decidia o nome.** O download volta como interrompido e sem
+  nome. Isso não é "nome recusado pelo sistema": o arquivo é pedido de novo com o mesmo nome.
 - **429 e throttling.** O `chrome.downloads` não expõe o status HTTP de um download. Quando um
   download é interrompido com erro de servidor ou de rede, a extensão faz uma **sonda GET**
   (`GetFileById(uniqueId)`) para descobrir o motivo.
@@ -304,8 +348,13 @@ obrigou um caminho específico:
 - O Chrome pode trocar a extensão de um arquivo pelo `Content-Type` da resposta. Se isso
   acontecer, o nome real fica registrado no `_renomeados.json` com o motivo
   `ajustado_pelo_chrome`.
-- Uma extensão de terceiros que reescreve nomes de download pode quebrar a árvore. O teste
-  obrigatório e a checagem de árvore achatada existem para pegar isso, não para impedir.
+- Uma extensão que escuta os downloads e foi instalada ou atualizada **depois** da
+  Mirrorpoint vence a disputa pelo nome, mesmo sem sugerir nome nenhum. O teste obrigatório e a
+  checagem de árvore achatada pegam isso, apagam as cópias soltas e dizem o que fazer:
+  recarregar a Mirrorpoint ou desativar a outra extensão. Uma extensão que se atualiza sozinha
+  pode voltar a ganhar depois da atualização.
+- Durante a rodada, a Mirrorpoint escuta a escolha de nome de **todos** os downloads do
+  navegador, para decidir os dela. Nos dos outros ela se abstém sem mudar nada.
 
 ## Começar outra pasta ou zerar
 
@@ -333,7 +382,8 @@ npm test
 
 Roda os testes unitários: nomes e caminhos, paginação de 12.003 arquivos, fallback de `$skip`
 ignorado, diff de snapshots, conferência e veredito, comparação com o disco, a árvore do
-relatório visual e a varredura de somente leitura.
+relatório visual, o nome que a extensão decide para cada download e a varredura de somente
+leitura.
 
 ```bash
 npm run test:e2e
@@ -349,7 +399,17 @@ carregada, mapeando `fanjasadvogados.sharepoint.com` para o servidor local. O te
 - verifica no disco uma cópia com um arquivo faltando, um com tamanho errado e sobras, e
   confere que só os dois divergentes são baixados de novo, por cima;
 - apaga o estado (como uma reinstalação), continua a partir da pasta `CD` e confere que só
-  o que faltava foi baixado.
+  o que faltava foi baixado;
+- roda tudo isso com uma extensão rival que decide o nome de todo download, carregada antes
+  da Mirrorpoint;
+- carrega a rival depois da Mirrorpoint e confere que o teste obrigatório reprova com a
+  causa certa, sem deixar cópia solta em Downloads, que o cartão da Mirrorpoint em
+  `chrome://extensions` nomeia a rival, e que o teste aprova depois que a Mirrorpoint volta a
+  ser a mais nova;
+- carrega um vizinho que baixa em subpasta antes da Mirrorpoint e confere que o nome dele é
+  mantido com a Mirrorpoint parada e com a rodada andando, sem atraso.
+
+`E2E_RIVAL=0` roda sem a extensão rival.
 
 O seletor de pasta do sistema não é automatizável. No E2E, a pasta `CD` é espelhada no OPFS
 do navegador, que tem a mesma API de leitura.
@@ -380,9 +440,12 @@ extensao/
     conferencia.js   Fase 4 e tabela por pasta
     relatorios.js    _renomeados, _pastas_vazias, _falhas, veredito, árvore do relatório
     disco.js         leitura da pasta CD (somente leitura) e comparação com a árvore
+    nomes.js         nome que a Mirrorpoint quer para cada download (onDeterminingFilename)
     util.js
 test/
   unit/              node --test
   e2e/               SharePoint simulado + Chromium real
+    rival/           extensão de teste que decide o nome de todo download
+    vizinho/         extensão de teste que baixa em subpasta sem decidir nomes
   sp-simulado.mjs
 ```

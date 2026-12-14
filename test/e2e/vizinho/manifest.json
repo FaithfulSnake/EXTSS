@@ -1,0 +1,7 @@
+{
+  "manifest_version": 3,
+  "name": "Vizinho (so para teste)",
+  "version": "1.0",
+  "description": "Outra extensao que baixa arquivos em subpasta, para o E2E conferir que a Mirrorpoint nao apaga o nome dela.",
+  "permissions": ["downloads"]
+}

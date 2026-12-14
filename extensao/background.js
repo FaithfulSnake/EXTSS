@@ -14,6 +14,7 @@ import { montarManifesto, compactar, descompactar, diffSnapshots } from './lib/m
 import { conferirArquivo, tabelaPorPasta, extrasLocais } from './lib/conferencia.js';
 import * as R from './lib/relatorios.js';
 import { compararComDisco, LIMITE_DISCO } from './lib/disco.js';
+import { NomesPedidos, chaveUrl } from './lib/nomes.js';
 
 const FASES_ATIVAS = new Set(['enumerando', 'adotando', 'teste', 'vazias', 'baixando', 'aguardando', 'conferindo', 'snapshot2']);
 const DANGER_OK = new Set([
@@ -46,6 +47,9 @@ const S = {
   dif: null, // diff snapshot 1 x snapshot 2 (persistido em 'dif')
 };
 
+// Nome que a Mirrorpoint quer para cada download em andamento (ver baixar()).
+const nomes = new NomesPedidos();
+
 function ctlInicial() {
   return {
     fase: 'ocioso',
@@ -67,6 +71,7 @@ function ctlInicial() {
     concluidoEm: null,
     adotar: false, // continuar uma copia anterior: le a pasta CD e aproveita o que ja esta certo
     adocao: null,
+    manifestoNaPasta: false, // _manifest.json gravado de fato em CD (senao, regrava no fim)
   };
 }
 
@@ -189,6 +194,7 @@ async function girar() {
   } finally {
     girando = false;
     await flush();
+    ajustarOuvinteNomes();
   }
 }
 
@@ -280,7 +286,8 @@ async function faseEnumerar() {
   } catch {
     /* sem medida */
   }
-  await gravarRelatorio('_manifest.json', m);
+  S.ctl.manifestoNaPasta = await gravarRelatorio('_manifest.json', m);
+  sujarCtl();
   await gravarRelatorio('_renomeados.json', relatorioRenomeados());
   mensagem(
     `Fase 1 ok: ${m.totais.pastas} pastas, ${m.totais.arquivos} arquivos, ${m.ignorados.length} ignorados ` +
@@ -350,6 +357,12 @@ async function faseTeste() {
   if (!andando) avaliarTeste();
 }
 
+/** O navegador gravou com OUTRO nome, e nao so sem as subpastas? (ignora o " (1)" do uniquify) */
+function nomeTrocado(pedido, real) {
+  const nome = (x) => basename(S.norm(x)).replace(/ \(\d+\)(?=\.[^.]*$|$)/, '');
+  return nome(pedido) !== nome(real);
+}
+
 function avaliarTeste() {
   const c = S.ctl;
   const res = c.teste.arquivos.map((rel) => {
@@ -372,10 +385,16 @@ function avaliarTeste() {
     c.teste.status = 'reprovado';
     c.fase = 'bloqueado';
     c.bloqueio = 'teste';
+    const f0 = fora.find((r) => r.real && nomeTrocado(r.pedido, r.real)) || fora[0];
+    const apagada = fora.every((r) => S.st.get(r.relPath).soltaApagada) ? '; a copia solta foi apagada' : '';
+    c.teste.causa = f0.real && nomeTrocado(f0.pedido, f0.real) ? 'nome_trocado' : 'sem_subpastas';
     mensagem(
-      `TESTE REPROVADO: o Chrome nao recriou as subpastas (pedido "${fora[0].pedido}", gravado em ` +
-        `"${fora[0].real}"). Rodada cheia NAO liberada. Desative extensoes que mexem em downloads ` +
-        '(e "Perguntar onde salvar"), depois clique Iniciar para testar de novo.',
+      'TESTE REPROVADO: o navegador nao gravou na arvore. ' +
+        `Pedido "${f0.pedido}", gravado como "${f0.real}"${apagada}. Rodada cheia NAO liberada. ` +
+        'Causa quase certa: outra extensao decidiu o nome dos downloads. Basta ela "escutar" downloads, ' +
+        'mesmo sem ser gerenciador de downloads. Em edge://extensions (ou chrome://extensions), o aviso ' +
+        'no cartao da Mirrorpoint diz qual foi. Clique em Recarregar na Mirrorpoint (a instalada por ' +
+        'ultimo ganha) ou desative a outra, e clique Iniciar.',
     );
   } else if (!ok.some((r) => r.profundidade >= alvo)) {
     c.teste.status = 'inconclusivo';
@@ -402,12 +421,7 @@ async function baixarKeep(relPasta) {
   const filename = C.RAIZ_LOCAL + '/' + (local ? local + '/' : '') + '.keep';
   let id;
   try {
-    id = await chrome.downloads.download({
-      url: 'data:text/plain;base64,',
-      filename,
-      conflictAction: 'overwrite',
-      saveAs: false,
-    });
+    id = await baixar({ url: 'data:text/plain;base64,', filename, conflictAction: 'overwrite' });
   } catch (e) {
     return { ok: false, pedido: filename, erro: String((e && e.message) || e) };
   }
@@ -416,7 +430,10 @@ async function baixarKeep(relPasta) {
   const esperado = S.norm(C.RAIZ_LOCAL + (local ? '/' + local : ''));
   const dirReal = dirname(S.norm(it.filename));
   const naArvore = S.ctl.raiz != null ? dirReal === S.ctl.raiz + esperado : dirReal.endsWith('/' + esperado);
-  if (!naArvore) return { ok: false, pedido: filename, erro: 'gravado fora da arvore: ' + it.filename, id };
+  if (!naArvore) {
+    await descartarArquivo(id);
+    return { ok: false, pedido: filename, erro: 'gravado fora da arvore (copia solta apagada): ' + it.filename };
+  }
   return { ok: true, pedido: filename, real: it.filename, id };
 }
 
@@ -583,7 +600,6 @@ function adicionarMotivoNome(st, motivo) {
 
 async function iniciarDownload(rel) {
   const st = S.st.get(rel);
-  const a = S.idx.get(rel);
   S.emVoo.add(rel);
   st.rodadaAnterior = st.ultimaRodada || 0;
   st.status = 'baixando';
@@ -613,12 +629,7 @@ async function iniciarDownload(rel) {
 
   let id;
   try {
-    id = await chrome.downloads.download({
-      url: SP.urlDownload(C.WEB, st.urlAtual || a.serverRelativeUrl),
-      filename: C.RAIZ_LOCAL + '/' + localDe(rel),
-      conflictAction: st.sobrescrever ? 'overwrite' : 'uniquify',
-      saveAs: false,
-    });
+    id = await baixar(pedidoDe(rel));
   } catch (e) {
     const msg = String((e && e.message) || e);
     if (/invalid filename/i.test(msg)) {
@@ -706,11 +717,14 @@ async function descartarDownload(id) {
   S.porDl.delete(id);
 }
 
-// Apaga do disco uma copia LOCAL errada (tamanho divergente). Nunca toca no SharePoint.
+// Apaga do disco uma copia LOCAL feita pela propria extensao que esta errada (tamanho
+// divergente, ou caiu fora da pasta pedida). Nunca toca no SharePoint. Devolve se apagou.
 async function descartarArquivo(id) {
-  if (id == null) return;
+  if (id == null) return false;
+  let apagou = false;
   try {
     await chrome.downloads.removeFile(id);
+    apagou = true;
   } catch {
     /* arquivo ja nao existe */
   }
@@ -720,11 +734,162 @@ async function descartarArquivo(id) {
     /* ok */
   }
   S.porDl.delete(id);
+  return apagou;
 }
 
 chrome.downloads.onChanged.addListener((d) => {
-  pronto.then(() => aoMudar(d)).catch((e) => console.error(e));
+  const terminou = Boolean(d.state && d.state.current !== 'in_progress');
+  if (terminou) nomes.esquecerId(d.id);
+  pronto
+    .then(() => aoMudar(d))
+    .then(() => {
+      if (terminou) ajustarOuvinteNomes();
+    })
+    .catch((e) => console.error(e));
 });
+
+// ---------------------------------------------------------------- quem decide o nome
+
+/** URL, nome local e acao de conflito do download de um arquivo do manifest. */
+function pedidoDe(rel) {
+  const st = S.st.get(rel);
+  const a = S.idx.get(rel);
+  return {
+    url: SP.urlDownload(C.WEB, (st && st.urlAtual) || a.serverRelativeUrl),
+    filename: C.RAIZ_LOCAL + '/' + localDe(rel),
+    conflictAction: st && st.sobrescrever ? 'overwrite' : 'uniquify',
+  };
+}
+
+/**
+ * Todo download da Mirrorpoint passa por aqui: registra o nome que ela quer ANTES de
+ * pedir o download, para responder quando o navegador perguntar (onDeterminingFilename).
+ */
+async function baixar({ url, filename, conflictAction }) {
+  // O pedido registrado mantem o ouvinte ligado ate o nome ser decidido (ajustarOuvinteNomes).
+  const pedido = nomes.pedir(url, filename, conflictAction);
+  // Ouvinte desligado (sem rodada): liga e da tempo de o navegador registra-lo antes de
+  // qualquer download (inclusive os que pedirem nome junto com este).
+  if (ouvirNomes(true)) ouvinteLigado = new Promise((r) => setTimeout(r, 150));
+  try {
+    await ouvinteLigado;
+    const id = await chrome.downloads.download({ url, filename, conflictAction, saveAs: false });
+    nomes.vincular(pedido, id);
+    return id;
+  } catch (e) {
+    nomes.esquecer(pedido);
+    throw e;
+  }
+}
+
+// O "filename" do chrome.downloads.download sozinho nao basta. Basta QUALQUER extensao ter um
+// ouvinte de onDeterminingFilename, mesmo um que nao sugere nome nenhum (o suggest() vazio
+// conta como decisao), para o nome pedido se perder e o arquivo cair solto na raiz de
+// Downloads com o nome do servidor (Chromium 569240938, 40706258, 41487413; visto no Edge).
+// Entao a Mirrorpoint decide o nome dos proprios downloads. Entre extensoes que decidem,
+// vale a instalada/atualizada por ultimo: Recarregar a Mirrorpoint a torna a mais nova.
+//
+// Para nao causar o mesmo estrago nos downloads dos outros, ela se abstem de verdade:
+// suggest() vazio apagaria o nome escolhido por outra extensao; um nome invalido com
+// 'uniquify' (ABSTER) o navegador descarta antes de comparar, e nada muda. E so ouve
+// enquanto ha rodada em andamento (ajustarOuvinteNomes).
+const ABSTER = Object.freeze({ filename: '.', conflictAction: 'uniquify' });
+let ouvindoNomes = false;
+let ouvinteLigado = Promise.resolve();
+
+function aoDeterminarNome(item, suggest) {
+  const deOutra = item.byExtensionId && item.byExtensionId !== chrome.runtime.id;
+  const pedido = deOutra ? null : nomes.tirar(item);
+  if (pedido) {
+    suggest({ filename: pedido.filename, conflictAction: pedido.conflictAction });
+    return undefined;
+  }
+  if (item.byExtensionId === chrome.runtime.id) {
+    // Download nosso sem pedido em memoria (o service worker reiniciou no meio):
+    // reconstroi pelo estado salvo; sem achar, fica o nome que ela mesma pediu ao criar.
+    pronto
+      .then(() => nomePeloEstado(item))
+      .then((p) => suggest(p ? { filename: p.filename, conflictAction: p.conflictAction } : ABSTER))
+      .catch(() => suggest(ABSTER));
+    return true;
+  }
+  suggest(ABSTER);
+  return undefined;
+}
+
+/** Liga ou desliga o ouvinte. Devolve true se mudou. */
+function ouvirNomes(sim) {
+  if (sim === ouvindoNomes) return false;
+  if (sim) chrome.downloads.onDeterminingFilename.addListener(aoDeterminarNome);
+  else chrome.downloads.onDeterminingFilename.removeListener(aoDeterminarNome);
+  ouvindoNomes = sim;
+  return true;
+}
+
+/** Ouve so enquanto ha rodada andando ou download dela ainda sem nome. */
+function ajustarOuvinteNomes() {
+  ouvirNomes(runAtivo() || S.emVoo.size > 0 || nomes.tamanho > 0);
+}
+
+// Registrado na avaliacao inicial do service worker, para o navegador acorda-lo quando um
+// download dela precisar de nome; carregado o estado, sai se nao houver rodada.
+ouvirNomes(true);
+pronto.then(ajustarOuvinteNomes).catch(() => {});
+
+/**
+ * Apaga as copias que a Mirrorpoint baixou e que cairam FORA da pasta pedida (sobras de
+ * tentativas em que outra extensao trocou o nome). So considera downloads feitos por ela
+ * mesma, de arquivos do manifest ou dos relatorios, e nunca uma copia que esta na pasta
+ * certa. Apaga so no disco local; nunca toca no SharePoint.
+ */
+async function limparSoltos() {
+  if (!S.m1) return 0;
+  const porChave = new Map();
+  for (const a of S.m1.arquivos) porChave.set(chaveUrl(SP.urlDownload(C.WEB, a.serverRelativeUrl)), a.relPath);
+  for (const [rel, st] of S.st) if (st.urlAtual) porChave.set(chaveUrl(SP.urlDownload(C.WEB, st.urlAtual)), rel);
+  let itens;
+  try {
+    // So downloads desta copia (depois da Fase 1): copia antiga de outra rodada, mesmo em outra
+    // pasta raiz, nunca e tocada.
+    itens = await chrome.downloads.search({ exists: true, state: 'complete', startedAfter: S.m1.geradoEm });
+  } catch {
+    return 0;
+  }
+  let n = 0;
+  for (const it of itens) {
+    if (it.byExtensionId !== chrome.runtime.id) continue;
+    let pastaCerta;
+    const relatorio = String(it.url).startsWith('data:application/json');
+    if (relatorio) {
+      pastaCerta = S.norm(C.RAIZ_LOCAL);
+    } else {
+      const rel = porChave.get(chaveUrl(it.url));
+      if (!rel) continue;
+      const dirLocal = dirname(localDe(rel));
+      pastaCerta = S.norm(C.RAIZ_LOCAL + (dirLocal ? '/' + dirLocal : ''));
+    }
+    if (dirname(S.norm(it.filename)).endsWith('/' + pastaCerta)) continue;
+    if (!(await descartarArquivo(it.id))) continue;
+    n++;
+    // Pode ter sido o _manifest.json: regrava na pasta certa no fim (gravarRelatoriosConferencia).
+    if (relatorio) S.ctl.manifestoNaPasta = false;
+  }
+  if (n) {
+    sujarCtl();
+    console.log(`[mirrorpoint] ${n} copia(s) solta(s) fora da arvore apagada(s)`);
+  }
+  return n;
+}
+
+function nomePeloEstado(item) {
+  const chave = chaveUrl(item.url);
+  for (const [rel, st] of S.st) {
+    if (st.status !== 'baixando' || !S.idx.has(rel)) continue;
+    const p = pedidoDe(rel);
+    if (chaveUrl(p.url) === chave) return p;
+  }
+  return null;
+}
 
 async function aoMudar(d) {
   const rel = S.porDl.get(d.id);
@@ -808,13 +973,24 @@ async function aoCompletar(rel, st, it) {
   st.real = it.filename;
   st.bytes = bytes;
   if (!checarArvore(rel, it.filename)) {
-    registrarFalha(rel, 'fora_da_arvore', `pedido ${C.RAIZ_LOCAL}/${localDe(rel)}, gravado em ${it.filename}`);
+    // A copia caiu fora da pasta pedida: e lixo deixado por ela em Downloads. Apaga so essa
+    // copia local (o download e dela mesma); nunca toca no SharePoint.
+    const apagada = await descartarArquivo(it.id);
+    st.dlId = null;
+    st.soltaApagada = apagada;
+    registrarFalha(
+      rel,
+      'fora_da_arvore',
+      `pedido ${C.RAIZ_LOCAL}/${localDe(rel)}, gravado em ${it.filename}` + (apagada ? ' (copia solta apagada)' : ''),
+    );
     S.ctl.achatadosSeguidos = (S.ctl.achatadosSeguidos || 0) + 1;
     sujarCtl();
     if (S.ctl.achatadosSeguidos >= 3 && S.ctl.fase !== 'teste') {
       await pausar(
-        'O Chrome gravou 3 arquivos seguidos fora da arvore (subpastas nao criadas). Rodada pausada. ' +
-          'Verifique extensoes que alteram downloads e clique Retomar.',
+        'O navegador gravou 3 arquivos seguidos fora da arvore (copias soltas apagadas). Rodada pausada. ' +
+          'Provavelmente outra extensao foi instalada ou atualizada agora e passou a decidir o nome dos ' +
+          'downloads. Em edge://extensions (ou chrome://extensions), o aviso no cartao da Mirrorpoint diz ' +
+          'qual foi. Clique em Recarregar na Mirrorpoint (ou desative a outra) e clique Retomar.',
       );
     }
     liberar(rel);
@@ -1220,14 +1396,18 @@ function esperarDownload(id, ms) {
 async function gravarRelatorio(nome, obj) {
   const url = 'data:application/json;charset=utf-8;base64,' + utf8Base64(JSON.stringify(obj, null, 2));
   try {
-    const id = await chrome.downloads.download({
-      url,
-      filename: C.RAIZ_LOCAL + '/' + nome,
-      conflictAction: 'overwrite',
-      saveAs: false,
-    });
+    const id = await baixar({ url, filename: C.RAIZ_LOCAL + '/' + nome, conflictAction: 'overwrite' });
     const it = await esperarDownload(id, 120_000);
     if (it && it.state === 'complete') {
+      if (!S.norm(it.filename).endsWith('/' + S.norm(C.RAIZ_LOCAL + '/' + nome))) {
+        await descartarArquivo(it.id);
+        mensagem(
+          `${C.RAIZ_LOCAL}/${nome} foi gravado fora da pasta, como "${it.filename}" (copia solta apagada): ` +
+            'outra extensao esta decidindo o nome dos downloads. O aviso no cartao da Mirrorpoint em ' +
+            'edge://extensions (ou chrome://extensions) diz qual; clique em Recarregar na Mirrorpoint.',
+        );
+        return false;
+      }
       descobrirRaiz(it.filename, nome);
       return true;
     }
@@ -1373,6 +1553,11 @@ async function gravarRelatoriosConferencia(conf, dif, final) {
   const fb = faltando.filter((f) => f.classe === 'faltou_baixar').length;
   const ver = R.veredito({ total, conferidos, faltando, dif, versaoNova, snapshot2: Boolean(dif) });
   const pastasOk = conf.linhas.filter((l) => l.ok).length;
+  if (!S.ctl.manifestoNaPasta) {
+    // O da Fase 1 caiu fora da pasta (outra extensao decidiu o nome) ou e de uma versao antiga.
+    S.ctl.manifestoNaPasta = await gravarRelatorio('_manifest.json', S.m1);
+    sujarCtl();
+  }
   await gravarRelatorio('_conferencia.json', {
     geradoEm: agora,
     final,
@@ -1395,7 +1580,8 @@ async function gravarRelatoriosConferencia(conf, dif, final) {
     observacao:
       'Contagem de ARQUIVOS comparada com a lista de Files e de SUBPASTAS com a lista de Folders, ' +
       'separadas (ItemCount do SharePoint soma as duas e nao e usado). Arquivos locais fora do manifest ' +
-      'vem do historico de downloads do Chrome (a extensao nao lista o disco); CD/_*.json e .keep ignorados.',
+      'vem do historico de downloads do navegador; a leitura real da pasta fica no _verificacao_disco.json ' +
+      '("Verificar no disco"). CD/_*.json e .keep ignorados.',
   });
   await gravarRelatorio('_falhas.json', {
     geradoEm: agora,
@@ -1747,6 +1933,14 @@ async function reconciliar() {
       if (it.paused && !S.ctl.pausado) chrome.downloads.resume(it.id).catch(() => {});
       continue;
     }
+    if (it.state === 'interrupted' && !it.filename) {
+      // O navegador fechou antes de decidir o nome do arquivo (ele cancela o download sem
+      // nome). Nao e nome recusado pelo sistema: tenta de novo com o mesmo nome.
+      await descartarDownload(it.id);
+      st.dlId = null;
+      devolver(rel, true);
+      continue;
+    }
     await processar(rel, it);
   }
   if (S.ctl.fase === 'baixando') montarFila();
@@ -1815,6 +2009,7 @@ async function pausar(texto) {
   pausarEmVoo();
   mensagem(texto || 'Pausado.');
   await salvarAgora();
+  ajustarOuvinteNomes();
 }
 
 async function cmdIniciar({ adotar = false } = {}) {
@@ -1838,10 +2033,13 @@ async function cmdIniciar({ adotar = false } = {}) {
       for (const rel of (c.teste && c.teste.arquivos) || []) {
         const st = S.st.get(rel);
         if (st && st.status === 'falhou' && st.motivo === 'fora_da_arvore') {
+          // Nao foi culpa do arquivo: devolve as tentativas.
           st.status = 'pendente';
+          st.tent = 0;
           sujar(rel);
         }
       }
+      c.soltasApagadas = (c.soltasApagadas || 0) + (await limparSoltos());
       c.teste = null;
       c.fase = 'teste';
       c.achatadosSeguidos = 0;
@@ -1981,6 +2179,7 @@ function status() {
     falhas: falhas.slice(0, 500),
     maxTentativas: C.MAX_TENTATIVAS,
     simultaneos: C.SIMULTANEOS,
+    ouvindoNomes,
   };
 }
 

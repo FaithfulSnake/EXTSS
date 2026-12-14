@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Mirrorpoint — SharePoint folder mirror",
   "short_name": "Mirrorpoint",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Espelha uma pasta do SharePoint no disco, arquivo por arquivo, insiste nas falhas e prova que a copia bate com a arvore original. Somente leitura.",
   "minimum_chrome_version": "116",
   "permissions": ["downloads", "storage"],
